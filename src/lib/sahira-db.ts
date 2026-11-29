@@ -8,7 +8,7 @@ let _productsCache = [];
 let _looksCache = [];
 let _reelsCache = [];
 let _salesTargetsCache = { daily: 500, monthly: 5000, monthlyUnits: 40 };
-let _storeConfigCache = { whatsappNumber: '' };
+let _storeConfigCache: any = { whatsappNumber: '', socialLinks: {} };
 let _reelSocialCache = { likedReels: {}, savedReels: {}, followedHandles: {}, likedComments: {}, commentsByReel: {}, customReels: [] };
 let _reelCommentsCache = {};
 let _initialized = false;
@@ -30,6 +30,7 @@ const normalizePhone = raw => {
 
 // Convert DB order_items rows to the app's item format
 const dbItemToAppItem = row => ({
+  dbId: row.id ?? null, // id baris order_items — untuk kemas kini yang tepat
   id: String(row.item_id || ''),
   variantId: Number(row.variant_id || 0),
   name: String(row.name || 'Item'),
@@ -79,8 +80,17 @@ const dbProductToApp = row => ({
   stock: Number(row.stock) || 0,
   sizes: Array.isArray(row.sizes) ? row.sizes : [],
   image: String(row.image || ''),
-  url: String(row.url || '')
+  url: String(row.url || ''),
+  // Atribut penapis Gallery (kolum baru — mungkin belum wujud jika migration belum dijalankan)
+  ...(row.color != null ? { color: String(row.color) } : {}),
+  ...(row.brand != null ? { brand: String(row.brand) } : {}),
+  ...(row.material != null ? { material: String(row.material) } : {}),
+  ...(row.style != null ? { style: String(row.style) } : {}),
+  ...(row.code != null && String(row.code).trim() ? { code: String(row.code).trim() } : {})
 });
+let _productAttrColumnsMissing = false;
+const PRODUCT_ATTR_COLUMNS = ['color', 'brand', 'material', 'style', 'code'];
+let _lookCodeColumnMissing = false;
 
 // Convert DB look row to app format
 const dbLookToApp = row => ({
@@ -89,7 +99,8 @@ const dbLookToApp = row => ({
   src: String(row.src || ''),
   srcset: String(row.srcset || ''),
   products: Array.isArray(row.products) ? row.products : [],
-  pins: Array.isArray(row.pins) ? row.pins : []
+  pins: Array.isArray(row.pins) ? row.pins : [],
+  ...(row.code != null && String(row.code).trim() ? { code: String(row.code).trim() } : {})
 });
 
 // Convert DB reel row to app format
@@ -143,7 +154,11 @@ export async function initDatabase() {
         };
       }
       if (configRes.data) {
-        _storeConfigCache = { whatsappNumber: String(configRes.data.whatsapp_number || '') };
+        const sl = configRes.data.social_links;
+        _storeConfigCache = {
+          whatsappNumber: String(configRes.data.whatsapp_number || ''),
+          socialLinks: sl && typeof sl === 'object' ? sl : {}
+        };
       }
 
       // Build reel social cache
@@ -210,8 +225,11 @@ export async function upsertMember(member) {
     phone: member.phone,
     phone_norm: phoneNorm,
     created_at: new Date().toISOString(),
-    last_login_at: new Date().toISOString()
+    last_login_at: new Date().toISOString(),
+    tier: 'member'
   };
+  // Masukkan ke senarai serta-merta (admin terus nampak), simpan ke database di latar belakang
+  _membersCache.unshift(newMember);
   try {
     const { data } = await supabase.from('members').insert({
       name: newMember.name,
@@ -220,13 +238,49 @@ export async function upsertMember(member) {
       created_at: newMember.created_at,
       last_login_at: newMember.last_login_at
     }).select().single();
-    if (data) {
-      _membersCache.unshift(data);
-      return data;
-    }
+    if (data) Object.assign(newMember, data);
   } catch (_) {}
-  _membersCache.unshift(newMember);
   return newMember;
+}
+
+// Tahap ahli: 'member' (biasa) atau 'vip' — dinaik taraf oleh admin
+let _memberTierColumnMissing = false;
+export async function setMemberTier(phoneNorm, tier) {
+  const t = tier === 'vip' ? 'vip' : 'member';
+  const m = _membersCache.find(x => x.phone_norm === phoneNorm);
+  if (!m) return { ok: false, error: 'not_found' };
+  m.tier = t;
+  m.vip_since = t === 'vip' ? (m.vip_since || new Date().toISOString()) : null;
+  if (_memberTierColumnMissing) return { ok: false, error: 'column_missing' };
+  try {
+    const { error } = await supabase.from('members').update({ tier: t, vip_since: m.vip_since }).eq('phone_norm', phoneNorm);
+    if (error) {
+      if (/tier|vip_since/.test(String(error.message || ''))) {
+        _memberTierColumnMissing = true;
+        console.warn('Kolum tier/vip_since belum wujud dalam jadual members. Jalankan migration 20261125110000_add_member_vip.sql.');
+        return { ok: false, error: 'column_missing' };
+      }
+      return { ok: false, error: error.message };
+    }
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+  return { ok: true };
+}
+
+// Muat semula senarai ahli (supaya status VIP terkini sampai ke pelanggan)
+export async function refreshMembersFromDb() {
+  try {
+    const { data, error } = await supabase.from('members').select('*').order('created_at', { ascending: false });
+    if (error || !data) return false;
+    // kekalkan ahli tempatan yang belum sempat disimpan ke database
+    const dbNorms = new Set(data.map(m => m.phone_norm));
+    const pending = _membersCache.filter(m => m.phone_norm && !dbNorms.has(m.phone_norm));
+    _membersCache = [...pending, ...data];
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 export async function deleteMember(phoneNorm) {
@@ -239,6 +293,7 @@ export function getOrdersCache() { return _ordersCache; }
 
 const sweepExpiredLocks = list => {
   const now = Date.now();
+  const expired = [];
   list.forEach(ord => {
     ord.items.forEach(it => {
       if (it.status === 'locked') {
@@ -247,13 +302,70 @@ const sweepExpiredLocks = list => {
           it.status = 'unlocked';
           it.unlockedAt = new Date(lockedMs + LOCK_TTL_MS).toISOString();
           it.unlockReason = 'auto-24h';
+          if (it.dbId != null) expired.push(it);
         }
       }
     });
   });
+  // Simpan status auto-unlock ke Supabase supaya semua peranti nampak stok dipulangkan
+  expired.forEach(it => {
+    supabase.from('order_items')
+      .update({ status: 'unlocked', unlocked_at: it.unlockedAt, unlock_reason: 'auto-24h' })
+      .eq('id', it.dbId).eq('status', 'locked')
+      .then(() => {}, () => {});
+  });
+  return expired.length;
 };
 
-export async function addOrderToDb({ customerName, customerPhone, items }) {
+// Kuantiti yang sedang "ditahan" bagi setiap produk:
+//  - item di-lock (belum tamat 24 jam), dan
+//  - item sudah dibayar tetapi stok belum ditolak.
+export function getReservedQtyByItem() {
+  sweepExpiredLocks(_ordersCache);
+  const map = {};
+  _ordersCache.forEach(ord => ord.items.forEach(it => {
+    if (it.status === 'locked' || (it.status === 'paid' && !it.stockDeducted)) {
+      map[it.id] = (map[it.id] || 0) + it.qty;
+    }
+  }));
+  return map;
+}
+
+// Muat semula pesanan dari Supabase (untuk stok terkini di semua peranti)
+export async function refreshOrdersFromDb() {
+  try {
+    const [ordersRes, itemsRes] = await Promise.all([
+      supabase.from('orders').select('*').order('created_at', { ascending: false }),
+      supabase.from('order_items').select('*')
+    ]);
+    if (ordersRes.error || itemsRes.error) return false;
+    _ordersCache = buildOrdersFromDb(ordersRes.data || [], itemsRes.data || []);
+    sweepExpiredLocks(_ordersCache);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+const updateOrderItemRow = async (ord, itemIdx, updates) => {
+  const item = ord.items[itemIdx];
+  if (!item) return;
+  try {
+    if (item.dbId != null) {
+      await supabase.from('order_items').update(updates).eq('id', item.dbId);
+      return;
+    }
+    // fallback lama (tiada dbId): cari ikut kedudukan
+    const { data: dbItems } = await supabase.from('order_items').select('id').eq('order_id', ord.id).order('id', { ascending: true });
+    if (dbItems && dbItems[itemIdx]) {
+      item.dbId = dbItems[itemIdx].id;
+      await supabase.from('order_items').update(updates).eq('id', item.dbId);
+    }
+  } catch (_) {}
+};
+
+export function addOrderToDb({ customerName, customerPhone, items }) {
+  // Satu id & satu nombor rujukan sahaja — sama di WhatsApp pelanggan, cache dan Supabase
   const now = new Date().toISOString();
   const orderId = 'ord-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -273,21 +385,6 @@ export async function addOrderToDb({ customerName, customerPhone, items }) {
     locked_at: now
   }));
 
-  try {
-    await supabase.from('orders').insert({
-      id: orderId,
-      ref,
-      customer_name: customerName || 'Pelanggan Sahira',
-      customer_phone: customerPhone || '',
-      created_at: now
-    });
-    if (orderItems.length) {
-      await supabase.from('order_items').insert(orderItems);
-    }
-  } catch (err) {
-    console.warn('Supabase order insert failed:', err);
-  }
-
   const appOrder = {
     id: orderId,
     ref,
@@ -295,6 +392,7 @@ export async function addOrderToDb({ customerName, customerPhone, items }) {
     customerPhone: customerPhone || '',
     createdAt: now,
     items: orderItems.map(oi => ({
+      dbId: null,
       id: oi.item_id,
       variantId: oi.variant_id,
       name: oi.name,
@@ -310,7 +408,28 @@ export async function addOrderToDb({ customerName, customerPhone, items }) {
       unlockReason: null
     }))
   };
+  // Masuk ke cache serta-merta → stok di kedai terus ditolak tanpa tunggu rangkaian
   _ordersCache.unshift(appOrder);
+
+  // Simpan ke Supabase di latar belakang
+  (async () => {
+    try {
+      await supabase.from('orders').insert({
+        id: orderId,
+        ref,
+        customer_name: appOrder.customerName,
+        customer_phone: appOrder.customerPhone,
+        created_at: now
+      });
+      if (orderItems.length) {
+        const { data: inserted } = await supabase.from('order_items').insert(orderItems).select('id');
+        if (Array.isArray(inserted)) inserted.forEach((row, i) => { if (appOrder.items[i]) appOrder.items[i].dbId = row.id; });
+      }
+    } catch (err) {
+      console.warn('Supabase order insert failed:', err);
+    }
+  })();
+
   return appOrder;
 }
 
@@ -335,13 +454,7 @@ export async function toggleOrderItemInDb(orderId, itemIdx, targetStatus) {
     item.paidAt = null; item.unlockedAt = now; item.unlockReason = 'manual';
     updates.paid_at = null; updates.unlocked_at = now; updates.unlock_reason = 'manual';
   }
-  // Find the DB row by order_id + item position
-  try {
-    const { data: dbItems } = await supabase.from('order_items').select('id').eq('order_id', orderId);
-    if (dbItems && dbItems[itemIdx]) {
-      await supabase.from('order_items').update(updates).eq('id', dbItems[itemIdx].id);
-    }
-  } catch (_) {}
+  await updateOrderItemRow(ord, itemIdx, updates);
   return item;
 }
 
@@ -363,16 +476,11 @@ export async function markOrderPaidInDb(orderId) {
   return true;
 }
 
-export async function markItemStockDeductedInDb(orderId, itemIdx) {
+export async function markItemStockDeductedInDb(orderId, itemIdx, deducted = true) {
   const ord = _ordersCache.find(o => o.id === orderId);
   if (!ord || !ord.items[itemIdx]) return false;
-  ord.items[itemIdx].stockDeducted = true;
-  try {
-    const { data: dbItems } = await supabase.from('order_items').select('id').eq('order_id', orderId);
-    if (dbItems && dbItems[itemIdx]) {
-      await supabase.from('order_items').update({ stock_deducted: true }).eq('id', dbItems[itemIdx].id);
-    }
-  } catch (_) {}
+  ord.items[itemIdx].stockDeducted = Boolean(deducted);
+  await updateOrderItemRow(ord, itemIdx, { stock_deducted: Boolean(deducted) });
   return true;
 }
 
@@ -419,6 +527,11 @@ export async function saveProductsToDb(items) {
     sizes: Array.isArray(it.sizes) ? it.sizes : [],
     image: String(it.image || ''),
     url: String(it.url || ''),
+    color: String(it.color || ''),
+    brand: String(it.brand || ''),
+    material: String(it.material || ''),
+    style: String(it.style || ''),
+    code: String(it.code || ''),
     sort_order: idx
   }));
   const previousIds = _productsCache.map(p => p.id);
@@ -430,7 +543,16 @@ export async function saveProductsToDb(items) {
     if (toDelete.length) await supabase.from('products').delete().in('id', toDelete);
     // Upsert
     for (const row of rows) {
-      await supabase.from('products').upsert(row, { onConflict: 'id' });
+      const payload = { ...row };
+      if (_productAttrColumnsMissing) PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
+      const { error } = await supabase.from('products').upsert(payload, { onConflict: 'id' });
+      // Jika kolum atribut belum ditambah dalam Supabase, simpan tanpa kolum tersebut (data lain tetap selamat)
+      if (error && !_productAttrColumnsMissing && PRODUCT_ATTR_COLUMNS.some(c => String(error.message || '').includes(c))) {
+        _productAttrColumnsMissing = true;
+        console.warn('Kolum color/brand/material/style/code belum wujud dalam jadual products. Jalankan migration 20261125 (attributes & item codes).');
+        PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
+        await supabase.from('products').upsert(payload, { onConflict: 'id' });
+      }
     }
   } catch (err) {
     console.warn('Supabase products save failed:', err);
@@ -448,13 +570,23 @@ export async function saveLooksToDb(looks) {
     srcset: String(lk.srcset || ''),
     products: Array.isArray(lk.products) ? lk.products : [],
     pins: Array.isArray(lk.pins) ? lk.pins : [],
+    code: String(lk.code || ''),
     sort_order: idx
   }));
   _looksCache = looks;
   try {
     // Clear and re-insert (looks don't have stable IDs in the app)
     await supabase.from('looks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    if (rows.length) await supabase.from('looks').insert(rows);
+    if (rows.length) {
+      const payload = _lookCodeColumnMissing ? rows.map(({ code, ...r }) => r) : rows;
+      const { error } = await supabase.from('looks').insert(payload);
+      // Kolum code belum wujud → simpan tanpa kod (data lain tetap selamat)
+      if (error && !_lookCodeColumnMissing && String(error.message || '').includes('code')) {
+        _lookCodeColumnMissing = true;
+        console.warn('Kolum code belum wujud dalam jadual looks. Jalankan migration 20261125100000_add_item_codes.sql.');
+        await supabase.from('looks').insert(rows.map(({ code, ...r }) => r));
+      }
+    }
   } catch (err) {
     console.warn('Supabase looks save failed:', err);
   }
@@ -507,6 +639,29 @@ export async function saveStoreConfigToDb(whatsappNumber) {
       updated_at: new Date().toISOString()
     });
   } catch (_) {}
+}
+
+// Pautan media sosial di footer (TikTok, Facebook, Instagram, Threads, YouTube, Telegram)
+export async function saveSocialLinksToDb(links) {
+  _storeConfigCache.socialLinks = { ...(links || {}) };
+  try {
+    const { error } = await supabase.from('store_config').upsert({
+      id: 1,
+      whatsapp_number: _storeConfigCache.whatsappNumber || '',
+      social_links: _storeConfigCache.socialLinks,
+      updated_at: new Date().toISOString()
+    });
+    if (error) {
+      if (String(error.message || '').includes('social_links')) {
+        console.warn('Kolum social_links belum wujud dalam store_config. Jalankan migration 20261126080000_add_social_links.sql.');
+        return { ok: false, error: 'column_missing' };
+      }
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
 }
 
 // ============ SALES TARGETS ============
