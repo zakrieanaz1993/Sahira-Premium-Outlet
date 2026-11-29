@@ -1,29 +1,20 @@
 // @ts-nocheck
 'use strict';
 import {
-  initDatabase, getMembersCache, upsertMember, deleteMember,
+  initDatabase, getMembersCache, upsertMember, deleteMember, setMemberTier, refreshMembersFromDb,
   getOrdersCache, addOrderToDb, toggleOrderItemInDb, markOrderPaidInDb,
   markItemStockDeductedInDb, deleteOrderFromDb, getSummaryStatsFromCache,
+  getReservedQtyByItem, refreshOrdersFromDb,
   getProductsCache, saveProductsToDb, getLooksCache, saveLooksToDb,
-  getReelsCache, saveReelsToDb, getStoreConfigCache, saveStoreConfigToDb,
+  getReelsCache, saveReelsToDb, getStoreConfigCache, saveStoreConfigToDb, saveSocialLinksToDb,
   getSalesTargetsCache, saveSalesTargetsToDb,
   getReelSocialCache, toggleReelLike, toggleReelSave, toggleReelFollow, addReelComment,
   saveAdminConfigToDb, resetAdminConfigInDb, normalizePhone as dbNormalizePhone,
   LOCK_TTL_MS as DB_LOCK_TTL
 } from './lib/sahira-db';
-import poplinShirtImg from './assets/images/poplin_button_shirt_1794675024731.jpg';
-import pinstripeDenimImg from './assets/images/pinstripe_wide_denim_1794675024193.jpg';
-import oliveRibbedKnitImg from './assets/images/olive_ribbed_knit_1794675025096.jpg';
-import creamCableKnitImg from './assets/images/cream_cable_knit_1794675026191.jpg';
-import charcoalKnitPoloImg from './assets/images/charcoal_knit_polo_1794675025897.jpg';
-import burgundyEyeletBlouseImg from './assets/images/burgundy_eyelet_blouse_1794675026093.jpg';
-import ivoryTieredSkirtImg from './assets/images/ivory_tiered_skirt_1794675026825.jpg';
-import tweedHerringboneBlazerImg from './assets/images/tweed_herringbone_blazer_1794675026295.jpg';
-import espressoSuedeJacketImg from './assets/images/espresso_suede_jacket_1794675028453.jpg';
-import camelPleatedTrousersImg from './assets/images/camel_pleated_trousers_1794675027231.jpg';
-import wovenCognacToteImg from './assets/images/woven_cognac_tote_1794675028062.jpg';
-import whiteMinimalSneakersImg from './assets/images/white_minimal_sneakers_1794675028691.jpg';
-import brownTasselLoafersImg from './assets/images/brown_tassel_loafers_1794675028671.jpg';
+
+// Nombor WhatsApp butik (default). Nombor yang diisi di Admin → Lock & Bayaran tetap diutamakan.
+const DEFAULT_BOUTIQUE_WA = '60128126477';
 
 window.decodeRunwayImage = image => {
   const reveal = () => image.decode().then(() => image.classList.add('is-decoded')).catch(() => { if (image.naturalWidth) image.classList.add('is-decoded'); });
@@ -150,40 +141,8 @@ window.SahiraLockOrders = (() => {
 
   const getOrders = () => getOrdersCache();
 
-  const addOrder = ({ customerName, customerPhone, items }) => {
-    let result = null;
-    addOrderToDb({ customerName, customerPhone, items }).then(ord => { result = ord; });
-    // Return a synchronous placeholder that will be replaced by the async result
-    // The async write-through populates the cache immediately
-    const now = new Date().toISOString();
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const ref = 'SHR-' + Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-    const orderId = 'ord-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-    const order = {
-      id: orderId,
-      ref,
-      customerName: customerName || 'Pelanggan Sahira',
-      customerPhone: customerPhone || '',
-      createdAt: now,
-      items: (items || []).map(it => ({
-        id: String(it.id || ''),
-        variantId: Number(it.variantId || 0),
-        name: String(it.name || 'Item'),
-        size: String(it.size || '-'),
-        qty: Math.max(1, parseInt(it.qty, 10) || 1),
-        unitPrice: Math.max(0, Number(it.unitPrice) || 0),
-        image: String(it.image || ''),
-        status: 'locked',
-        stockDeducted: false,
-        lockedAt: now,
-        paidAt: null,
-        unlockedAt: null,
-        unlockReason: null
-      }))
-    };
-    // The async addOrderToDb already unshifted to cache, but we return our sync version
-    return result || order;
-  };
+  // Pesanan terus masuk ke senarai (stok ditahan serta-merta); nombor rujukan sama dengan di database
+  const addOrder = ({ customerName, customerPhone, items }) => addOrderToDb({ customerName, customerPhone, items });
 
   const toggleItemStatus = (orderId, itemIdx, targetStatus) => {
     toggleOrderItemInDb(orderId, itemIdx, targetStatus);
@@ -197,10 +156,12 @@ window.SahiraLockOrders = (() => {
     return true;
   };
 
-  const markItemStockDeducted = (orderId, itemIdx) => {
-    markItemStockDeductedInDb(orderId, itemIdx);
+  const markItemStockDeducted = (orderId, itemIdx, deducted = true) => {
+    markItemStockDeductedInDb(orderId, itemIdx, deducted);
     return true;
   };
+  const getReserved = () => getReservedQtyByItem();
+  const refresh = () => refreshOrdersFromDb();
 
   const deleteOrder = orderId => {
     deleteOrderFromDb(orderId);
@@ -217,8 +178,51 @@ window.SahiraLockOrders = (() => {
     markOrderPaid,
     markItemStockDeducted,
     deleteOrder,
-    getSummaryStats
+    getSummaryStats,
+    getReserved,
+    refresh
   };
+})();
+
+// Stok tersedia untuk pelanggan = stok − (di-lock dalam 24 jam + dibayar tetapi belum ditolak)
+window.SahiraStock = {
+  reserved(itemId) {
+    try { return window.SahiraLockOrders?.getReserved?.()[itemId] || 0; } catch (_) { return 0; }
+  },
+  available(item) {
+    if (!item) return 0;
+    const stock = Math.max(0, Number(item.stock) || 0);
+    return Math.max(0, stock - this.reserved(item.id));
+  },
+  findItem(itemId) {
+    try {
+      const list = (typeof activeConfig === 'object' && Array.isArray(activeConfig?.items)) ? activeConfig.items : [];
+      return list.find(it => it.id === itemId) || null;
+    } catch (_) { return null; }
+  }
+};
+
+// Setiap minit: muat semula pesanan dari Supabase; paparkan semula stok jika ada perubahan
+(() => {
+  let lastSig = '';
+  const sig = () => JSON.stringify(window.SahiraLockOrders?.getReserved?.() || {});
+  setTimeout(() => { lastSig = sig(); }, 3000);
+  setInterval(async () => {
+    if (document.hidden) return;
+    // pelanggan yang log masuk: semak status VIP terkini
+    if (window.SahiraAuth?.getUser?.()) {
+      const before = window.SahiraAuth.isVip?.();
+      if (await refreshMembersFromDb() && window.SahiraAuth.isVip?.() !== before) window.SahiraAuth.refresh?.();
+    }
+    await window.SahiraLockOrders?.refresh?.();
+    const now = sig();
+    if (now === lastSig) return;
+    lastSig = now;
+    if (document.querySelector('dialog[open]')) return; // jangan ganggu bila dialog dibuka
+    window.HomeView?.render?.();
+    window.OrbitGallery?.render?.();
+    window.SahiraAdminRefreshOrders?.();
+  }, 60000);
 })();
 
 window.SahiraAuth = (() => {
@@ -247,9 +251,19 @@ window.SahiraAuth = (() => {
       phone: m.phone,
       phoneNorm: m.phone_norm,
       createdAt: m.created_at ? new Date(m.created_at).toISOString() : new Date().toISOString(),
-      lastLoginAt: m.last_login_at ? new Date(m.last_login_at).toISOString() : new Date().toISOString()
+      lastLoginAt: m.last_login_at ? new Date(m.last_login_at).toISOString() : new Date().toISOString(),
+      tier: m.tier === 'vip' ? 'vip' : 'member',
+      vipSince: m.vip_since || null
     }));
   };
+
+  // Status VIP dibaca terus dari rekod ahli (bukan sesi lama) supaya naik taraf admin terus kelihatan
+  const getMemberRecord = user => {
+    if (!user?.phoneNorm) return null;
+    return getMembers().find(m => m.phoneNorm === user.phoneNorm) || null;
+  };
+  const isVip = user => getMemberRecord(user)?.tier === 'vip';
+  const VIP_BADGE = '<span class="vip-badge" title="Ahli VIP Sahira Premium Outlet"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.9 6.9 7.1.6-5.4 4.7 1.7 7-6.3-3.9-6.3 3.9 1.7-7L2 9.5l7.1-.6z"/></svg>VIP</span>';
 
   const saveMembers = list => {
     // No-op: members are now persisted via upsertMember/deleteMember to Supabase
@@ -316,7 +330,13 @@ window.SahiraAuth = (() => {
     msgEl.hidden = false;
   };
 
+  let lastBagLoginState = null;
   const syncBagInputsFromUser = user => {
+    const nowLoggedIn = Boolean(user);
+    if (lastBagLoginState !== null && lastBagLoginState !== nowLoggedIn) {
+      setTimeout(() => window.RunwayBag?.render?.().catch?.(() => {}), 0);
+    }
+    lastBagLoginState = nowLoggedIn;
     const bagName = document.getElementById('bag-customer-name');
     const bagPhone = document.getElementById('bag-customer-phone');
     const bagAuthBar = document.getElementById('bag-auth-bar');
@@ -332,11 +352,11 @@ window.SahiraAuth = (() => {
         try { localStorage.setItem('sahira_bag_phone_v1', user.phone); } catch (_) {}
       }
       if (bagAuthBar) bagAuthBar.classList.add('is-logged-in');
-      if (bagAuthCopy) bagAuthCopy.innerHTML = `Log masuk sebagai <strong>${escHtml(user.name)}</strong> · ${escHtml(user.phone)}`;
+      if (bagAuthCopy) bagAuthCopy.innerHTML = `Log masuk sebagai <strong>${escHtml(user.name)}</strong>${isVip(user) ? ` ${VIP_BADGE}` : ''} · ${escHtml(user.phone)}`;
       if (bagAuthBtn) bagAuthBtn.textContent = 'Akaun Saya';
     } else {
       if (bagAuthBar) bagAuthBar.classList.remove('is-logged-in');
-      if (bagAuthCopy) bagAuthCopy.textContent = 'Log masuk pantas (Nama & No. Tel) untuk auto-isi & semak status Lock anda.';
+      if (bagAuthCopy) bagAuthCopy.innerHTML = '<strong>Log masuk dulu</strong> untuk Lock Item &amp; hantar ke WhatsApp.';
       if (bagAuthBtn) bagAuthBtn.textContent = 'Masuk / Daftar';
     }
   };
@@ -398,13 +418,19 @@ window.SahiraAuth = (() => {
 
   const syncUI = () => {
     const user = getUser();
+    const vip = Boolean(user) && isVip(user);
     if (headerBtn) headerBtn.classList.toggle('is-logged-in', Boolean(user));
+    if (headerBtn) headerBtn.classList.toggle('is-vip', vip);
     if (headerLabel) {
       headerLabel.textContent = user ? user.name.split(/\s+/)[0] : 'Masuk';
     }
     if (headerBtn) {
-      headerBtn.title = user ? `Akaun: ${user.name} (${user.phone})` : 'Log Masuk / Daftar (Nama & No. Tel)';
+      let hv = headerBtn.querySelector('.vip-badge');
+      if (vip && !hv) headerBtn.insertAdjacentHTML('beforeend', VIP_BADGE);
+      else if (!vip && hv) hv.remove();
+      headerBtn.title = user ? `Akaun: ${user.name} (${user.phone})${vip ? ' · Ahli VIP' : ''}` : 'Log Masuk / Daftar (Nama & No. Tel)';
     }
+    document.body.classList.toggle('is-vip-member', vip);
     syncBagInputsFromUser(user);
 
     if (user) {
@@ -412,12 +438,18 @@ window.SahiraAuth = (() => {
       if (memberView) memberView.hidden = false;
       if (titleEl) titleEl.textContent = 'Akaun Pelanggan';
       if (memberAvatar) memberAvatar.textContent = (user.name || 'S').charAt(0).toUpperCase();
-      if (memberNameEl) memberNameEl.textContent = user.name;
+      if (memberNameEl) memberNameEl.innerHTML = `${escHtml(user.name)}${vip ? ` ${VIP_BADGE}` : ''}`;
+      document.querySelector('.auth-member-card')?.classList.toggle('is-vip', vip);
       if (memberPhoneEl) memberPhoneEl.textContent = user.phone;
       if (memberSinceEl) {
         let joined = '';
         try { joined = new Date(user.createdAt).toLocaleDateString('ms-MY', { day: '2-digit', month: 'short', year: 'numeric' }); } catch (_) {}
-        memberSinceEl.textContent = joined ? `Ahli sejak ${joined}` : 'Ahli Sahira Premium Outlet';
+        let vipDt = '';
+        const rec = getMemberRecord(user);
+        if (vip && rec?.vipSince) { try { vipDt = new Date(rec.vipSince).toLocaleDateString('ms-MY', { day: '2-digit', month: 'short', year: 'numeric' }); } catch (_) {} }
+        memberSinceEl.textContent = vip
+          ? (vipDt ? `Ahli VIP sejak ${vipDt}` : 'Ahli VIP Sahira Premium Outlet')
+          : (joined ? `Ahli sejak ${joined}` : 'Ahli Sahira Premium Outlet');
       }
       renderMemberOrders(user);
     } else {
@@ -551,6 +583,7 @@ window.SahiraAuth = (() => {
     normalizePhone,
     toWaDigits,
     signInOrRegister,
+    isVip: u => isVip(u || getUser()),
     refresh: syncUI
   };
 })();
@@ -647,13 +680,26 @@ window.RunwayBag = (() => {
     }
     return unlockedCount;
   };
+  // Pelanggan mesti log masuk dulu sebelum boleh Lock Item & hantar ke WhatsApp
+  const isLoggedIn = () => Boolean(window.SahiraAuth?.getUser?.());
+  // Semak stok tersedia (stok − item yang sedang di-lock pelanggan lain)
+  const availableFor = productId => {
+    const item = window.SahiraStock?.findItem?.(productId);
+    return item ? window.SahiraStock.available(item) : Infinity;
+  };
+  const requireLogin = (msg = 'Sila log masuk dulu untuk Lock Item & hantar ke WhatsApp.') => {
+    if (isLoggedIn()) return true;
+    notify(msg);
+    window.SahiraAuth?.open?.('login');
+    return false;
+  };
   const getBoutiqueWhatsapp = () => {
     try {
       if (typeof activeConfig === 'object' && activeConfig?.whatsappNumber) {
         return String(activeConfig.whatsappNumber).replace(/[^\d]/g, '');
       }
     } catch (_) {}
-    return '';
+    return DEFAULT_BOUTIQUE_WA;
   };
   const custInput = document.getElementById('bag-customer-name');
   const phoneInput = document.getElementById('bag-customer-phone');
@@ -722,8 +768,9 @@ window.RunwayBag = (() => {
       const img = document.createElement('img'); img.src = product.image; img.alt = product.name;
       const details = document.createElement('div');
       const title = document.createElement('h3'); title.textContent = product.name;
-      const options = document.createElement('p'); options.textContent = `Size ${variant.o.join(' / ')} · Quantity ${entry.quantity} · ${money(lineTotal)}${product.discount > 0 ? ` (-${product.discount}%)` : ''}`;
-      details.append(title, options);
+      const options = document.createElement('p'); options.className = 'bag-row-meta'; options.textContent = `${(product.code || window.SahiraStock?.findItem?.(product.id)?.code) ? (product.code || window.SahiraStock.findItem(product.id).code) + ' · ' : ''}Saiz ${variant.o.join(' / ')} · Kuantiti ${entry.quantity}`;
+      const priceEl = document.createElement('p'); priceEl.className = 'bag-row-price'; priceEl.textContent = `${money(lineTotal)}${product.discount > 0 ? ` (-${product.discount}%)` : ''}`;
+      details.append(title, options, priceEl);
       if (product.url && /^https?:\/\//i.test(product.url)) {
         try {
           const url = new URL(product.url);
@@ -740,6 +787,15 @@ window.RunwayBag = (() => {
       lockCheck.checked = Boolean(entry.locked);
       lockCheck.setAttribute('aria-label', 'Lock Item ' + product.name);
       lockCheck.onchange = () => {
+        if (lockCheck.checked && !requireLogin('Log masuk dulu untuk Lock Item.')) {
+          lockCheck.checked = false;
+          return;
+        }
+        if (lockCheck.checked && availableFor(product.id) < entry.quantity) {
+          lockCheck.checked = false;
+          notify(`Maaf, "${product.name}" sedang di-lock oleh pelanggan lain / habis stok.`);
+          return;
+        }
         entry.locked = lockCheck.checked;
         entry.lockedAt = entry.locked ? Date.now() : null;
         save();
@@ -785,9 +841,13 @@ window.RunwayBag = (() => {
     }
     const totalEl = document.getElementById('bag-total');
     if (totalEl) {
-      if (!entries.length) totalEl.textContent = '';
-      else if (lockedCount > 0) totalEl.textContent = `Jumlah Di-Lock (${lockedUnits} unit): ${money(lockedTotal)} · Anggaran keseluruhan ${money(total)}`;
-      else totalEl.textContent = `Anggaran keseluruhan ${money(total)} · Sila tick Lock Item`;
+      if (!entries.length) totalEl.innerHTML = '';
+      else if (lockedCount > 0) totalEl.innerHTML = `
+        <div class="bag-total-row"><span>Jumlah di-lock (${lockedUnits} unit)</span><strong>${money(lockedTotal)}</strong></div>
+        ${lockedTotal !== total ? `<div class="bag-total-sub"><span>Anggaran keseluruhan beg</span><span>${money(total)}</span></div>` : ''}`;
+      else totalEl.innerHTML = `
+        <div class="bag-total-row"><span>Anggaran keseluruhan</span><strong>${money(total)}</strong></div>
+        <div class="bag-total-sub is-hint"><span>Tick Lock Item untuk kunci stok</span></div>`;
     }
     clearInterval(bagOfferTimer);
     if (hasLiveOffer) {
@@ -801,9 +861,13 @@ window.RunwayBag = (() => {
         if (ended) render();
       }, 1000);
     }
+    const guest = !isLoggedIn();
+    document.getElementById('bag-dialog')?.classList.toggle('is-guest', guest);
     if (exportBtn) exportBtn.disabled = !entries.length;
     if (exportLabel) {
-      exportLabel.textContent = lockedCount > 0 ? `Hantar ke WhatsApp (${lockedCount} Lock Item)` : 'Hantar ke WhatsApp';
+      exportLabel.textContent = guest
+        ? 'Log masuk untuk Lock & Hantar WhatsApp'
+        : (lockedCount > 0 ? `Hantar ke WhatsApp (${lockedCount} Lock Item)` : 'Hantar ke WhatsApp');
     }
   }
   async function add(items) {
@@ -819,6 +883,7 @@ window.RunwayBag = (() => {
   document.getElementById('bag-lock-all')?.addEventListener('click', () => {
     if (!entries.length) return;
     const allLocked = entries.every(e => e.locked);
+    if (!allLocked && !requireLogin('Log masuk dulu untuk Lock Item.')) return;
     const now = Date.now();
     entries.forEach(e => {
       e.locked = !allLocked;
@@ -829,11 +894,14 @@ window.RunwayBag = (() => {
   });
   document.getElementById('open-bag').addEventListener('click',()=>{
     window.SahiraAuth?.refresh?.();
+    // muat semula tempahan di latar belakang supaya semakan stok semasa Hantar adalah terkini
+    window.SahiraLockOrders?.refresh?.().then(ok => { if (ok && document.getElementById('bag-dialog')?.open) render(); });
     render().then(()=>document.getElementById('bag-dialog').showModal()).catch(e=>notify(e.message));
   });
   document.getElementById('close-bag').addEventListener('click',()=>document.getElementById('bag-dialog').close());
   document.getElementById('bag-dialog').addEventListener('click',event=>{if(event.target===event.currentTarget){const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)event.currentTarget.close();}});
   document.getElementById('export-bag').addEventListener('click',async()=>{
+    if (!requireLogin()) return;
     const catalog = await catalogPromise;
     sweepLocks(false);
     const lockedEntries = entries.filter(e => e.locked && find(catalog, e.id));
@@ -853,11 +921,26 @@ window.RunwayBag = (() => {
       window.SahiraAuth?.signInOrRegister?.({ name: rawName, phone: rawPhone, mode: 'signup', silent: true });
     }
 
+    // Pastikan stok masih ada (guna data terkini dalam memori — dimuat semula bila beg dibuka & setiap minit).
+    // Tidak menunggu rangkaian di sini supaya WhatsApp tetap boleh dibuka (browser telefon sekat pop-up yang lambat).
+    const unavailable = lockedEntries.filter(e => {
+      const { product } = find(catalog, e.id);
+      return availableFor(product.id) < e.quantity;
+    });
+    if (unavailable.length) {
+      const names = unavailable.map(e => find(catalog, e.id).product.name).join(', ');
+      unavailable.forEach(e => { e.locked = false; e.lockedAt = null; });
+      save();
+      render();
+      notify(`Maaf, item ini baru sahaja di-lock oleh pelanggan lain: ${names}. Sila semak semula beg anda.`);
+      return;
+    }
     const lockedItems = lockedEntries.map(e => {
       const { product, variant } = find(catalog, e.id);
       return {
         id: product.id,
         variantId: variant.id,
+        code: String(product.code || window.SahiraStock?.findItem?.(product.id)?.code || ''),
         name: product.name,
         size: variant.o.join(' / '),
         qty: e.quantity,
@@ -866,6 +949,13 @@ window.RunwayBag = (() => {
       };
     });
     const order = window.SahiraLockOrders.addOrder({ customerName, customerPhone, items: lockedItems });
+    // Item yang dihantar kini direkod sebagai tempahan (stok ditahan 24 jam) — keluarkan dari beg
+    const submittedIds = new Set(lockedEntries.map(e => e.id));
+    entries = entries.filter(e => !submittedIds.has(e.id));
+    save();
+    render().catch(() => {});
+    window.HomeView?.render?.();
+    window.OrbitGallery?.render?.();
     window.SahiraAdminRefreshOrders?.();
     window.SahiraAuth?.refresh?.();
     const receiptEl = document.getElementById('bag-lock-receipt');
@@ -877,11 +967,11 @@ window.RunwayBag = (() => {
     const lines = [
       '*SAHIRA PREMIUM OUTLET — LOCK ITEM & TEMPAHAN*',
       `No. Rujukan: #${order.ref}`,
-      `Nama: ${customerName}`,
+      `Nama: ${customerName}${window.SahiraAuth?.isVip?.() ? ' (Ahli VIP ★)' : ''}`,
       ...(customerPhone ? [`No. Telefon: ${customerPhone}`] : []),
       '',
       '*Senarai Item Di-Lock:*',
-      ...lockedItems.map((it, idx) => `${idx + 1}. [LOCK ✓] ${it.name} · Saiz ${it.size} · Kuantiti ${it.qty} · ${money(it.unitPrice * it.qty)}`),
+      ...lockedItems.map((it, idx) => `${idx + 1}. [LOCK ✓] ${it.code ? `[${it.code}] ` : ''}${it.name} · Saiz ${it.size} · Kuantiti ${it.qty} · ${money(it.unitPrice * it.qty)}`),
       '',
       `*Jumlah Lock Item:* ${money(lockedSubtotal)}`,
       '*Tempoh Lock:* 24 jam (auto-unlock jika tiada bayaran lengkap)',
@@ -911,6 +1001,25 @@ window.RunwayBag = (() => {
     const catalog = await catalogPromise;
     if (!Number.isSafeInteger(variantId) || !find(catalog, variantId)) {
       throw new Error('Item habis stok atau saiz tidak tersedia.');
+    }
+    {
+      const { product } = find(catalog, variantId);
+      if (availableFor(product.id) < 1) {
+        notify(`Maaf, "${product.name}" sedang di-lock oleh pelanggan lain / habis stok.`);
+        return;
+      }
+    }
+    if (!isLoggedIn()) {
+      // simpan dulu ke beg supaya pilihan tak hilang, kemudian minta log masuk
+      if (!entries.find(e => e.id === variantId)) {
+        entries.push({ id: variantId, quantity: 1, locked: false, lockedAt: null });
+        save();
+        await render();
+      }
+      const lb = document.getElementById('orbit-lightbox');
+      if (lb?.open) lb.close();
+      requireLogin('Item disimpan ke beg. Log masuk dulu untuk Lock Item.');
+      return;
     }
     const now = Date.now();
     const existing = entries.find(e => e.id === variantId);
@@ -2207,149 +2316,13 @@ function optimizeUploadedImage(file, preserveAlpha = false) {
   });
 }
 
-const DEFAULT_LOOKS = [
-  {
-    name: 'White Poplin & Pinstripe Denim',
-    desc: 'Crisp white button-down shirt, wide-leg pinstripe denim, mocha chiffon shawl & clean leather sneakers.',
-    src: '/assets/aistudio/Hijabi_Woman_in_Casual_Denim_Style_ec4eaf01.png',
-    srcset: '/assets/aistudio/Hijabi_Woman_in_Casual_Denim_Style_ec4eaf01.png 640w, /assets/aistudio/Hijabi_Woman_in_Casual_Denim_Style_ec4eaf01.png 1080w',
-    products: ['chiffon-shawl-mocha', 'poplin-button-shirt', 'pinstripe-wide-trousers', 'white-minimal-sneakers'],
-    pins: [{ x: 50, y: 12 }, { x: 51, y: 34 }, { x: 49, y: 66 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Ivory Shirt & Navy Mini Tote',
-    desc: 'Relaxed ivory collared shirt, navy pinstripe trousers, mocha chiffon shawl & white minimal sneakers.',
-    src: '/assets/aistudio/Hijabi_Fashion_Look_with_Navy_Handbag_5adce09a.png',
-    srcset: '/assets/aistudio/Hijabi_Fashion_Look_with_Navy_Handbag_5adce09a.png 640w, /assets/aistudio/Hijabi_Fashion_Look_with_Navy_Handbag_5adce09a.png 1080w',
-    products: ['chiffon-shawl-mocha', 'poplin-button-shirt', 'pinstripe-wide-trousers', 'white-minimal-sneakers'],
-    pins: [{ x: 50, y: 12 }, { x: 51, y: 33 }, { x: 51, y: 68 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Taupe Knit & Shearling Tote',
-    desc: 'Soft heritage knit pullover, pinstripe wide-leg trousers, mocha chiffon shawl & cream leather sneakers.',
-    src: '/assets/aistudio/Hijabi_Woman_with_Knit_Tote_Outfit_aeb92822.png',
-    srcset: '/assets/aistudio/Hijabi_Woman_with_Knit_Tote_Outfit_aeb92822.png 640w, /assets/aistudio/Hijabi_Woman_with_Knit_Tote_Outfit_aeb92822.png 1080w',
-    products: ['chiffon-shawl-mocha', 'cream-cable-knit', 'pinstripe-wide-trousers', 'white-minimal-sneakers'],
-    pins: [{ x: 50, y: 12 }, { x: 49, y: 32 }, { x: 52, y: 64 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Modest Vest & Hobo Bag',
-    desc: 'Cream satin button blouse, heritage woven handbag & minimalist watch cuff styling.',
-    src: '/assets/aistudio/Elegant_Hijab_Look_with_Monogram_Bag_7447f0d6.png',
-    srcset: '/assets/aistudio/Elegant_Hijab_Look_with_Monogram_Bag_7447f0d6.png 640w, /assets/aistudio/Elegant_Hijab_Look_with_Monogram_Bag_7447f0d6.png 1080w',
-    products: ['poplin-button-shirt', 'woven-cognac-tote', 'studio-timepiece-cuff-set'],
-    pins: [{ x: 38, y: 32 }, { x: 34, y: 42 }, { x: 74, y: 40 }]
-  },
-  {
-    name: 'Olive Knit & Signature Tote',
-    desc: 'Ribbed olive crewneck knit, tailored earth-toned wide trousers & structured dark leather tote.',
-    src: '/assets/aistudio/Casual_Look_with_Coach_Tote_ee2fc167.png',
-    srcset: '/assets/aistudio/Casual_Look_with_Coach_Tote_ee2fc167.png 640w, /assets/aistudio/Casual_Look_with_Coach_Tote_ee2fc167.png 1080w',
-    products: ['olive-ribbed-knit', 'camel-pleated-trousers', 'pebble-signature-handbag'],
-    pins: [{ x: 51, y: 30 }, { x: 51, y: 66 }, { x: 31, y: 43 }]
-  },
-  {
-    name: 'Cream Knit & Chain Tote',
-    desc: 'Warm cream heritage pullover, tailored pleated trousers, woven cognac tote & clean leather sneakers.',
-    src: '/assets/aistudio/Casual_Smart_Style_with_Coach_Tote_000c19cf.png',
-    srcset: '/assets/aistudio/Casual_Smart_Style_with_Coach_Tote_000c19cf.png 640w, /assets/aistudio/Casual_Smart_Style_with_Coach_Tote_000c19cf.png 1080w',
-    products: ['cream-cable-knit', 'camel-pleated-trousers', 'woven-cognac-tote', 'white-minimal-sneakers'],
-    pins: [{ x: 50, y: 30 }, { x: 52, y: 60 }, { x: 32, y: 71 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Floral Shirt & Dotted Tulle Skirt',
-    desc: 'Mocha chiffon shawl, ivory pleated maxi skirt, woven leather tote & studio low-top sneakers.',
-    src: '/assets/aistudio/Elegant_Modest_Fashion_Portrait_06e2bc09.png',
-    srcset: '/assets/aistudio/Elegant_Modest_Fashion_Portrait_06e2bc09.png 640w, /assets/aistudio/Elegant_Modest_Fashion_Portrait_06e2bc09.png 1080w',
-    products: ['chiffon-shawl-mocha', 'ivory-tiered-skirt', 'woven-cognac-tote', 'white-minimal-sneakers'],
-    pins: [{ x: 50, y: 12 }, { x: 52, y: 68 }, { x: 37, y: 65 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Black Eyelet & Champagne Pleats',
-    desc: 'Champagne pleated lace-trim maxi skirt & woven cognac leather handbag.',
-    src: '/assets/aistudio/Elegant_Woven_Handbag_Outfit_Portrait_067b0c3e.png',
-    srcset: '/assets/aistudio/Elegant_Woven_Handbag_Outfit_Portrait_067b0c3e.png 640w, /assets/aistudio/Elegant_Woven_Handbag_Outfit_Portrait_067b0c3e.png 1080w',
-    products: ['ivory-tiered-skirt', 'woven-cognac-tote'],
-    pins: [{ x: 52, y: 64 }, { x: 29, y: 47 }]
-  },
-  {
-    name: 'Burgundy Tassel & Ivory Tiered Skirt',
-    desc: 'Burgundy daisy-embroidered tassel blouse, ivory tiered lace maxi skirt & gold atelier accessories.',
-    src: '/assets/aistudio/Burgundy_Blouse_and_Ivory_Tiered_Skirt_66854bbb.png',
-    srcset: '/assets/aistudio/Burgundy_Blouse_and_Ivory_Tiered_Skirt_66854bbb.png 640w, /assets/aistudio/Burgundy_Blouse_and_Ivory_Tiered_Skirt_66854bbb.png 1080w',
-    products: ['burgundy-eyelet-blouse', 'ivory-tiered-skirt', 'studio-timepiece-cuff-set'],
-    pins: [{ x: 49, y: 30 }, { x: 52, y: 66 }, { x: 67, y: 22 }]
-  },
-  {
-    name: 'Cream Linen & Dusty Blue Floral Skirt',
-    desc: 'Natural cream linen button blouse paired with minimalist watch & studio gold cuff accessories.',
-    src: '/assets/aistudio/Elegant_Blouse_and_Floral_Tiered_Skirt_4157807e.png',
-    srcset: '/assets/aistudio/Elegant_Blouse_and_Floral_Tiered_Skirt_4157807e.png 640w, /assets/aistudio/Elegant_Blouse_and_Floral_Tiered_Skirt_4157807e.png 1080w',
-    products: ['poplin-button-shirt', 'studio-timepiece-cuff-set'],
-    pins: [{ x: 50, y: 30 }, { x: 70, y: 47 }]
-  },
-  {
-    name: 'Charcoal Polo & Signature Handbag',
-    desc: 'Charcoal knit collared polo, pleated sand trousers, heritage leather tote & clean minimal sneakers.',
-    src: '/assets/aistudio/Casual_Style_with_Signature_Handbag_cdc81361.png',
-    srcset: '/assets/aistudio/Casual_Style_with_Signature_Handbag_cdc81361.png 640w, /assets/aistudio/Casual_Style_with_Signature_Handbag_cdc81361.png 1080w',
-    products: ['charcoal-knit-polo', 'camel-pleated-trousers', 'woven-cognac-tote', 'white-minimal-sneakers'],
-    pins: [{ x: 51, y: 30 }, { x: 52, y: 62 }, { x: 29, y: 71 }, { x: 48, y: 95 }]
-  },
-  {
-    name: 'Tweed Blazer & Pebble Leather Bag',
-    desc: 'Brown herringbone tweed 3-piece blazer, camel wool trousers, pebble leather bag & tassel loafers.',
-    src: '/assets/aistudio/Smartly_Dressed_Man_with_Leather_Bag_26b060d1.png',
-    srcset: '/assets/aistudio/Smartly_Dressed_Man_with_Leather_Bag_26b060d1.png 640w, /assets/aistudio/Smartly_Dressed_Man_with_Leather_Bag_26b060d1.png 1080w',
-    products: ['tweed-herringbone-blazer', 'camel-pleated-trousers', 'pebble-signature-handbag', 'brown-tassel-loafers'],
-    pins: [{ x: 51, y: 32 }, { x: 53, y: 62 }, { x: 29, y: 72 }, { x: 69, y: 92 }]
-  },
-  {
-    name: 'Espresso Suede & Cream Knit',
-    desc: 'Espresso suede zip jacket, cream heritage knit pullover, tailored chinos, pebble leather bag & minimal sneakers.',
-    src: '/assets/aistudio/Stylish_Traveller_with_Leather_Bag_62143d8f.png',
-    srcset: '/assets/aistudio/Stylish_Traveller_with_Leather_Bag_62143d8f.png 640w, /assets/aistudio/Stylish_Traveller_with_Leather_Bag_62143d8f.png 1080w',
-    products: ['espresso-suede-jacket', 'cream-cable-knit', 'camel-pleated-trousers', 'pebble-signature-handbag', 'white-minimal-sneakers'],
-    pins: [{ x: 51, y: 29 }, { x: 51, y: 38 }, { x: 51, y: 64 }, { x: 24, y: 42 }, { x: 49, y: 95 }]
-  }
-];
+// Tiada data bawaan — Outfit, Stok/Item & Hand Rail Video diurus sepenuhnya
+// oleh admin dan disimpan dalam database Supabase.
+const DEFAULT_LOOKS: any[] = [];
 
-const DEFAULT_ITEMS = [
-  { id: 'poplin-button-shirt', name: 'Crisp Ivory Poplin Shirt', type: 'Sahira Modest', category: 'apparel', isNew: false, price: 119.0, stock: 24, sizes: ['S', 'M', 'L', 'XL'], image: poplinShirtImg, url: '' },
-  { id: 'pinstripe-wide-trousers', name: 'Pinstripe Wide-Leg Denim', type: 'Sahira Denim', category: 'apparel', isNew: false, price: 139.0, stock: 18, sizes: ['S', 'M', 'L', 'XL'], image: pinstripeDenimImg, url: '' },
-  { id: 'olive-ribbed-knit', name: 'Olive Ribbed Crewneck Knit', type: 'Sahira Premium Outlet', category: 'apparel', isNew: false, price: 145.0, stock: 16, sizes: ['S', 'M', 'L', 'XL'], image: oliveRibbedKnitImg, url: '' },
-  { id: 'cream-cable-knit', name: 'Cream Heritage Knit Pullover', type: 'Sahira Premium Outlet', category: 'apparel', isNew: false, price: 149.0, stock: 21, sizes: ['S', 'M', 'L', 'XL'], image: creamCableKnitImg, url: '' },
-  { id: 'charcoal-knit-polo', name: 'Charcoal Knit Collared Polo', type: 'Sahira Premium Outlet', category: 'apparel', isNew: false, price: 135.0, stock: 15, sizes: ['S', 'M', 'L', 'XL'], image: charcoalKnitPoloImg, url: '' },
-  { id: 'burgundy-eyelet-blouse', name: 'Burgundy Eyelet Tassel Blouse', type: 'Sahira Modest', category: 'apparel', isNew: true, price: 135.0, stock: 14, sizes: ['S', 'M', 'L', 'XL'], image: burgundyEyeletBlouseImg, url: '' },
-  { id: 'ivory-tiered-skirt', name: 'Ivory Pleated Tiered Skirt', type: 'Sahira Modest', category: 'apparel', isNew: false, price: 155.0, stock: 19, sizes: ['S', 'M', 'L', 'XL'], image: ivoryTieredSkirtImg, url: '' },
-  { id: 'tweed-herringbone-blazer', name: 'Herringbone Tweed 3-Piece Blazer', type: 'Sahira Tailored', category: 'apparel', isNew: true, price: 289.0, stock: 12, sizes: ['S', 'M', 'L', 'XL'], image: tweedHerringboneBlazerImg, url: '' },
-  { id: 'espresso-suede-jacket', name: 'Espresso Suede Zip Jacket', type: 'Sahira Tailored', category: 'apparel', isNew: true, price: 269.0, stock: 10, sizes: ['S', 'M', 'L', 'XL'], image: espressoSuedeJacketImg, url: '' },
-  { id: 'camel-pleated-trousers', name: 'Tailored Camel Pleated Trousers', type: 'Sahira Tailored', category: 'apparel', isNew: false, price: 159.0, stock: 17, sizes: ['S', 'M', 'L', 'XL'], image: camelPleatedTrousersImg, url: '' },
-  { id: 'white-minimal-sneakers', name: 'Studio Minimal Leather Sneakers', type: 'Sahira Footwear', category: 'footwear', isNew: false, price: 149.0, stock: 22, sizes: ['38', '39', '40', '41', '42', '43', '44', '45'], image: whiteMinimalSneakersImg, url: '' },
-  { id: 'brown-tassel-loafers', name: 'Heritage Leather Tassel Loafers', type: 'Sahira Footwear', category: 'footwear', isNew: true, price: 179.0, stock: 14, sizes: ['40', '41', '42', '43', '44', '45', '46'], image: brownTasselLoafersImg, url: '' },
-  { id: 'chiffon-shawl-mocha', name: 'Mocha Matte Chiffon Shawl', type: 'Sahira Modest', category: 'tudung', isNew: true, price: 49.0, stock: 24, sizes: ['Bidang 45', 'Bidang 48', 'Shawl 1.8m'], image: '/assets/products/tudung-chiffon-shawl.jpg', url: '' },
-  { id: 'pebble-signature-handbag', name: 'Espresso Pebble Leather Bag', type: 'Sahira Leather', category: 'handbag', isNew: true, price: 249.0, stock: 9, sizes: ['Medium', 'Weekender', 'One Size'], image: '/assets/products/signature-leather-handbag.jpg', url: '' },
-  { id: 'woven-cognac-tote', name: 'Cognac Woven Leather Tote', type: 'Sahira Leather', category: 'handbag', isNew: true, price: 219.0, stock: 13, sizes: ['Mini', 'Medium', 'One Size'], image: wovenCognacToteImg, url: '' },
-  { id: 'heritage-leather-belt', name: 'Heritage Brass Leather Belt', type: 'Sahira Premium Outlet', category: 'belt', isNew: false, price: 79.0, stock: 16, sizes: ['S/M', 'M/L', 'L/XL'], image: '/assets/products/classic-leather-belt.jpg', url: '' },
-  { id: 'charcoal-twill-topi', name: 'Washed Charcoal Twill Cap', type: 'Sahira Street', category: 'topi', isNew: true, price: 55.0, stock: 20, sizes: ['Free Size', 'Adjustable'], image: '/assets/products/editorial-twill-topi.jpg', url: '' },
-  { id: 'studio-timepiece-cuff-set', name: 'Minimalist Watch & Cuff Set', type: 'Sahira Atelier', category: 'accessories', isNew: false, price: 169.0, stock: 11, sizes: ['Free Size', 'S/M'], image: '/assets/products/minimalist-accessories-set.jpg', url: '' }
-];
+const DEFAULT_ITEMS: any[] = [];
 
-const DEFAULT_REELS = [
-  { id: 'reel-look-4', lookIndex: 4, videoUrl: '/assets/aistudio/rotate_360_3350c316_ae31630a.mp4', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'apparel', caption: '360° Studio Spin — Olive Knit & Signature Tote. Tengok drape & padanan beg dari setiap sudut! #SahiraPremiumOutlet #360Lookbook #HandRailPro', audio: '360° Studio Spin — Sahira Track 05', baseLikes: 18110, baseSaves: 3610, baseShares: 940, bgTone: ['#141416', '#242329'], comments: [{ id: 'c10', author: '@iqbal.studio', time: '19m', ts: Date.now() - 1140000, likes: 147, text: '360° spin ni memang nampak jelas drape sweater olive dengan tote tu!', replies: [] }, { id: 'c11', author: '@mira_luxe', time: '5h', ts: Date.now() - 18000000, likes: 38, text: 'Cutting seluar lebar dia kemas dari depan sampai belakang.', replies: [] }] },
-  { id: 'reel-look-0', lookIndex: 0, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'apparel', caption: 'White Poplin & Pinstripe Denim — crisp daily rotation dari Sahira Premium Outlet. #SahiraPremiumOutlet #HandRailPro #ModestStyle', audio: 'Original Audio — Sahira Premium Outlet 01', baseLikes: 14820, baseSaves: 2140, baseShares: 685, bgTone: ['#191817', '#2b2927'], comments: [{ id: 'c1', author: '@farid_kicks', time: '14m', ts: Date.now() - 840000, likes: 128, text: 'Cutting kemeja putih & denim pinstripe tu nampak kemas gila!', replies: [{ id: 'r1', author: '@sahirapremiumoutlet', isCreator: true, time: '9m', text: '@farid_kicks Betul! Kain selesa dan drape dia memang jatuh cantik.' }] }, { id: 'c2', author: '@aisyahlook', time: '1h', ts: Date.now() - 3600000, likes: 64, text: 'Kalau tinggi 168cm ambil size M ke S?', replies: [] }, { id: 'c3', author: '@danial.fits', time: '3h', ts: Date.now() - 10800000, likes: 41, text: 'Terus tambah full look masuk styling bag, jimat 10% 🔥', replies: [] }] },
-  { id: 'reel-look-10', lookIndex: 10, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'handbag', caption: 'Charcoal Knit Polo & Signature Handbag — smart casual minimal dengan seluar lipat krim. #SahiraOutlet #VintageStyle #HandRailPro', audio: 'Studio Cadence — Sahira Mix 11', baseLikes: 11420, baseSaves: 1960, baseShares: 520, bgTone: ['#161615', '#292826'], comments: [{ id: 'c18', author: '@zarif_fits', time: '12m', ts: Date.now() - 720000, likes: 84, text: 'Polo knit kelabu gelap + beg kulit ni nampak classy habis!', replies: [] }] },
-  { id: 'reel-look-1', lookIndex: 1, videoUrl: '', handle: '@orbitstudio', verified: true, following: false, category: 'tudung', caption: 'Ivory Shirt, Mocha Chiffon Tudung & Pinstripe Wide Denim rotation. Gaya minimalis harian yang kemas. #SahiraRunway #GalleryEdit', audio: 'Gallery Night Loop — Hand Rail Mix', baseLikes: 9430, baseSaves: 1520, baseShares: 412, bgTone: ['#16181a', '#282c30'], comments: [{ id: 'c4', author: '@haziq_archv', time: '25m', ts: Date.now() - 1500000, likes: 92, text: 'Minimalist tapi ada aura mewah. Suka padanan tudung & kemeja tu!', replies: [] }, { id: 'c5', author: '@hana_wears', time: '2h', ts: Date.now() - 7200000, likes: 33, text: 'Bidang 48 ada stok lagi ke?', replies: [] }] },
-  { id: 'reel-look-2', lookIndex: 2, videoUrl: '', handle: '@kicks_my', verified: true, following: true, category: 'footwear', caption: 'Taupe Knit, Mocha Chiffon & Minimal Leather Sneakers — selesa dan hangat untuk keluar santai hujung minggu. #SahiraStyle #SneakerReel', audio: 'Concrete Pulse — 118 BPM Studio Cut', baseLikes: 21340, baseSaves: 4380, baseShares: 1120, bgTone: ['#1a1716', '#2f2826'], comments: [{ id: 'c6', author: '@izham_sole', time: '6m', ts: Date.now() - 360000, likes: 215, text: 'Tone warna taupe ni memang lembut bila kena cahaya studio!', replies: [{ id: 'r2', author: '@kicks_my', isCreator: true, time: '3m', text: '@izham_sole Setuju, mudah sangat nak suai padan.' }] }, { id: 'c7', author: '@syafiqah.s', time: '48m', ts: Date.now() - 2880000, likes: 51, text: 'Tap Shop Look kat bawah tu terus boleh pilih saiz senang.', replies: [] }] },
-  { id: 'reel-look-3', lookIndex: 3, videoUrl: '', handle: '@amir_fitcheck', verified: false, following: false, category: 'accessories', caption: 'Modest Vest, Minimalist Watch & Woven Tote lookbook breakdown. Simple formula tapi setiap detail tajam! #SahiraDay #OOTD', audio: 'Lo-Fi Runway Cadence — Original', baseLikes: 7890, baseSaves: 980, baseShares: 290, bgTone: ['#171817', '#262825'], comments: [{ id: 'c8', author: '@nadia_styled', time: '32m', ts: Date.now() - 1920000, likes: 74, text: '9.5/10! Jam kulit coklat & cuff gold tu melengkapkan look ni.', replies: [] }, { id: 'c9', author: '@azim.co', time: '4h', ts: Date.now() - 14400000, likes: 29, text: 'Kemas teruk look ni 👌', replies: [] }] },
-  { id: 'reel-look-5', lookIndex: 5, videoUrl: '', handle: '@court_handrail', verified: true, following: false, category: 'footwear', caption: 'Cream Knit, Tailored Trousers & Woven Tote bundle. Tengok detail jahitan dan pergerakan silhouette! #SahiraPremiumOutlet #HandRailPro', audio: 'Tunnel Walk — Hand Rail Sub Bass', baseLikes: 12650, baseSaves: 1890, baseShares: 530, bgTone: ['#181715', '#2d2a24'], comments: [{ id: 'c12', author: '@hakim_hoops', time: '11m', ts: Date.now() - 660000, likes: 109, text: 'Padanan warna krim dengan seluar lebar memang nampak clean habis!', replies: [] }, { id: 'c13', author: '@zati_n', time: '2h', ts: Date.now() - 7200000, likes: 22, text: 'Baru tahu boleh terus bundle semua item kat tab Shop Look sebelah kanan.', replies: [] }] },
-  { id: 'reel-look-6', lookIndex: 6, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'tudung', caption: 'Floral shirt + ivory dotted tulle maxi skirt, woven tote & mocha chiffon shawl. Lembut bergerak untuk OOTD harian. #SahiraVintage', audio: 'Soft Linen Waltz — Sahira Edit 07', baseLikes: 16480, baseSaves: 2940, baseShares: 710, bgTone: ['#1c1816', '#332b26'], comments: [{ id: 'c14', author: '@nadira.co', time: '8m', ts: Date.now() - 480000, likes: 88, text: 'Skirt labuh putih dengan shawl mocha ni nampak klasik sangat!', replies: [] }] },
-  { id: 'reel-look-7', lookIndex: 7, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'handbag', caption: 'Black daisy eyelet blouse dipadankan dengan champagne pleated skirt & woven cognac tote. #VintageCollection #SahiraOutlet', audio: 'Champagne Drape — Studio Cut 08', baseLikes: 13920, baseSaves: 2310, baseShares: 605, bgTone: ['#171615', '#2b2824'], comments: [{ id: 'c15', author: '@aina_styled', time: '22m', ts: Date.now() - 1320000, likes: 67, text: 'Skirt pleated dia jatuh kemas gila dengan beg anyaman tu.', replies: [] }] },
-  { id: 'reel-look-8', lookIndex: 8, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: false, category: 'apparel', caption: 'Burgundy tassel eyelet blouse + ivory tiered maxi skirt. Ton hangat yang menaikkan seri vintage. #BurgundyEdit #Sahira', audio: 'Velvet Evening — Sahira Tape 09', baseLikes: 19240, baseSaves: 3780, baseShares: 890, bgTone: ['#1d1416', '#352226'], comments: [{ id: 'c16', author: '@laila.wardrobe', time: '16m', ts: Date.now() - 960000, likes: 112, text: 'Warna burgundy ni memang nampak eksklusif dan manis!', replies: [] }] },
-  { id: 'reel-look-9', lookIndex: 9, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'accessories', caption: 'Cream linen blouse & minimalist atelier accessories — effortless weekend silhouette. #SahiraPremiumOutlet', audio: 'Morning Meadow — Studio Reel 10', baseLikes: 15390, baseSaves: 2680, baseShares: 640, bgTone: ['#15181c', '#252c36'], comments: [{ id: 'c17', author: '@farah_m', time: '29m', ts: Date.now() - 1740000, likes: 73, text: 'Kemeja linen krim ni cantik sangat untuk pakai pergi event santai.', replies: [] }] },
-  { id: 'reel-look-11', lookIndex: 11, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'footwear', caption: 'Tweed Blazer, Camel Trousers, Loafers & Pebble Leather Bag — tailored herringbone 3-piece klasik. #ClassicMenswear #SahiraOutlet', audio: 'Savile Heritage — Sahira Track 12', baseLikes: 14680, baseSaves: 2890, baseShares: 675, bgTone: ['#191512', '#2f2722'], comments: [{ id: 'c19', author: '@razak_tailor', time: '11m', ts: Date.now() - 660000, likes: 96, text: 'Padanan blazer tweed, loafer & beg kulit coklat tu kemas gila!', replies: [] }] },
-  { id: 'reel-look-12', lookIndex: 12, videoUrl: '', handle: '@sahirapremiumoutlet', verified: true, following: true, category: 'apparel', caption: 'Espresso Suede Jacket, Cream Knit & Pebble Leather Bag — gaya kembara santai hujung minggu. #SahiraTraveller #VintageCollection', audio: 'Weekend Departure — Studio Reel 13', baseLikes: 17320, baseSaves: 3150, baseShares: 790, bgTone: ['#181513', '#2d2621'], comments: [{ id: 'c20', author: '@amirul_vibe', time: '18m', ts: Date.now() - 1080000, likes: 118, text: 'Kombinasi suede espresso + knit krim + beg kulit ni memang clean untuk travel.', replies: [] }] }
-];
+const DEFAULT_REELS: any[] = [];
 
 const escText = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clampDiscount = d => Math.min(95, Math.max(0, Math.round(Number(d) || 0)));
@@ -2537,9 +2510,15 @@ function normalizeAdminConfig(raw) {
       stock,
       sizes,
       image: String(it.image || fallback.image || ''),
-      url: String(it.url ?? fallback.url ?? '')
+      url: String(it.url ?? fallback.url ?? ''),
+      color: String(it.color || defItemsMap[it.id]?.color || '').trim(),
+      brand: String(it.brand || defItemsMap[it.id]?.brand || '').trim(),
+      material: String(it.material || defItemsMap[it.id]?.material || '').trim(),
+      style: String(it.style || defItemsMap[it.id]?.style || '').trim(),
+      code: String(it.code || '').trim().toUpperCase()
     };
   });
+  assignCodes(items, 'SPO', 4);
 
   const validIds = new Set(items.map(i => i.id));
   const rawLooks = Array.isArray(raw?.looks) && raw.looks.length ? raw.looks : DEFAULT_LOOKS;
@@ -2566,9 +2545,11 @@ function normalizeAdminConfig(raw) {
       src,
       srcset: String(lk.srcset || (src ? `${src} 640w, ${src} 1080w` : '')),
       products: limitedProducts,
-      pins
+      pins,
+      code: String(lk.code || '').trim().toUpperCase()
     };
   });
+  assignCodes(looks, 'LK', 3);
 
   const rawReels = Array.isArray(raw?.reels) && raw.reels.length ? raw.reels : DEFAULT_REELS;
   const reels = rawReels.map((r, idx) => ({
@@ -2592,6 +2573,31 @@ function normalizeAdminConfig(raw) {
 
   return { looks, items, reels, whatsappNumber };
 }
+
+// Kod unik item (SPO-0001) & outfit (LK-001). Kod sedia ada dikekalkan;
+// item baharu / tanpa kod / kod berganda diberi nombor seterusnya.
+function assignCodes(list, prefix, pad) {
+  if (!Array.isArray(list)) return list;
+  const re = new RegExp('^' + prefix + '-(\\d+)$');
+  let max = 0;
+  list.forEach(x => { const m = re.exec(String(x?.code || '')); if (m) max = Math.max(max, parseInt(m[1], 10)); });
+  const seen = new Set();
+  list.forEach(x => {
+    if (!x) return;
+    let c = String(x.code || '').trim().toUpperCase();
+    if (!c || seen.has(c)) { max += 1; c = `${prefix}-${String(max).padStart(pad, '0')}`; }
+    x.code = c;
+    seen.add(c);
+  });
+  return list;
+}
+function ensureConfigCodes(cfg) {
+  if (!cfg) return cfg;
+  assignCodes(cfg.items, 'SPO', 4);
+  assignCodes(cfg.looks, 'LK', 3);
+  return cfg;
+}
+(window as any).SahiraCodes = { assignCodes, ensureConfigCodes };
 
 const LEGACY_DEMO_IDS = new Set([
   'tatum-5-orbit-copy', 'tshirt', 'sweatshirt', 'tatum-5-orbit',
@@ -2649,10 +2655,10 @@ function renderLookThumbPickerTrigger(look, idx) {
   const num = String(idx + 1).padStart(2, '0');
   const pinCount = Array.isArray(look?.products) ? look.products.length : 1;
   return `
-    <span class="admin-picker-thumb is-look"><img src="${esc(look?.src || '')}" alt="${esc(look?.name || '')}" loading="lazy"></span>
+    <span class="admin-picker-thumb is-look">${look?.src ? `<img src="${esc(look.src)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="6" r="3"/><path d="M8 22l1-9h6l1 9M9 13l-2-4h10l-2 4"/></svg></span>
     <span class="admin-picker-meta">
       <span class="admin-picker-name">Look ${num} — ${esc(look?.name || 'Outfit')}</span>
-      <span class="admin-picker-sub">${pinCount} item pin</span>
+      <span class="admin-picker-sub">${look?.code ? `<b class="sahira-code">${esc(look.code)}</b> · ` : ''}${pinCount} item pin</span>
     </span>
     <svg class="admin-picker-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
   `;
@@ -2661,6 +2667,10 @@ function renderLookThumbPickerTrigger(look, idx) {
 function renderLookThumbPickerMarkup({ looks, selIndex = 0, hiddenId = '', videoIdx = undefined }) {
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const list = Array.isArray(looks) ? looks : [];
+  if (!list.length) {
+    const hid = hiddenId ? `id="${esc(hiddenId)}"` : `data-vid-field="lookIndex" data-idx="${videoIdx}"`;
+    return `<div class="admin-picker-empty"><input type="hidden" ${hid} value="0"><span>Belum ada outfit.</span> Tambah outfit di tab <b>Outfits &amp; Runway</b> dahulu.</div>`;
+  }
   const safeIdx = Math.min(Math.max(0, list.length - 1), Math.max(0, Number(selIndex) || 0));
   const activeLook = list[safeIdx] || list[0] || { name: 'Outfit', src: '', products: [] };
   const hiddenAttr = hiddenId
@@ -2675,11 +2685,11 @@ function renderLookThumbPickerMarkup({ looks, selIndex = 0, hiddenId = '', video
     const num = String(li + 1).padStart(2, '0');
     const pinCount = Array.isArray(lk.products) ? lk.products.length : 1;
     return `
-      <button type="button" class="admin-picker-opt${isSel ? ' is-selected' : ''}" data-picker-choose="${li}" data-search-text="${esc(`look ${num} ${lk.name || ''} ${lk.desc || ''}`.toLowerCase())}">
-        <span class="admin-picker-opt-img is-look"><img src="${esc(lk.src || '')}" alt="" loading="lazy"></span>
+      <button type="button" class="admin-picker-opt${isSel ? ' is-selected' : ''}" data-picker-choose="${li}" data-search-text="${esc(`${lk.code || ''} ${String(lk.code || '').replace('-', '')} look ${num} ${lk.name || ''} ${lk.desc || ''}`.toLowerCase())}">
+        <span class="admin-picker-opt-img is-look">${lk.src ? `<img src="${esc(lk.src)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="6" r="3"/><path d="M8 22l1-9h6l1 9M9 13l-2-4h10l-2 4"/></svg></span>
         <span class="admin-picker-opt-info">
           <span class="admin-picker-opt-name">Look ${num} — ${esc(lk.name || '')}</span>
-          <span class="admin-picker-opt-sub">${pinCount} item pin${lk.desc ? ` · ${esc(lk.desc)}` : ''}</span>
+          <span class="admin-picker-opt-sub">${lk.code ? `<b class="sahira-code">${esc(lk.code)}</b> · ` : ''}${pinCount} item pin${lk.desc ? ` · ${esc(lk.desc)}` : ''}</span>
         </span>
         ${isSel ? '<span class="admin-picker-opt-check" aria-hidden="true">✓</span>' : ''}
       </button>
@@ -2694,7 +2704,7 @@ function renderLookThumbPickerMarkup({ looks, selIndex = 0, hiddenId = '', video
       </button>
       <div class="admin-picker-menu" hidden>
         <div class="admin-picker-search-wrap">
-          <input type="search" class="admin-picker-search" data-picker-search placeholder="Cari Look atau nama outfit...">
+          <input type="search" class="admin-picker-search" data-picker-search placeholder="Cari kod (LK-003), Look atau nama outfit...">
         </div>
         <div class="admin-picker-list" role="listbox">
           ${rows}
@@ -2774,7 +2784,7 @@ function applyConfigToDOM(rawCfg) {
         const itemsHtml = paired.map((prod, itemIdx) => {
           originalSum += getSalePrice(prod);
           const variants = buildVariantsForItem(prod);
-          const stock = Number(prod.stock ?? 0);
+          const stock = Math.max(0, Number(prod.stock ?? 0) - (window.SahiraStock?.reserved?.(prod.id) || 0));
           const soldOut = stock <= 0;
           const lowStock = stock > 0 && stock <= 5;
           const cardNo = itemIdx + 1;
@@ -2869,8 +2879,9 @@ function applyConfigToDOM(rawCfg) {
   if (piecesCountEl) piecesCountEl.textContent = String(items.length).padStart(2, '0');
   if (reelsCountEl) reelsCountEl.textContent = String(reels.length).padStart(2, '0');
   if (homeAllTab) homeAllTab.textContent = `All (${String(items.length).padStart(2, '0')})`;
-  if (looksSummaryEl) looksSummaryEl.textContent = `${looks.length} curated vintage & modest looks styled head to toe. Mix timeless outerwear, flowy shawls, classic leather bags, and everyday outlet staples.`;
-  if (footerSummaryEl) footerSummaryEl.textContent = `${looks.length} curated vintage & modest looks styled head to toe. Timeless outerwear, scarves, leather bags, and footwear.`;
+  // Ayat hero kini teks tetap (index.html) — tidak lagi dijana di sini
+  // Alamat footer kini statik dalam index.html
+  //   if (footerSummaryEl) footerSummaryEl.textContent = `${looks.length} curated vintage & modest looks styled head to toe. Timeless outerwear, scarves, leather bags, and footwear.`;
 
   // Sync #rail-up-look picker with thumbnails in public Hand Rail upload modal
   const railLookWrap = document.getElementById('rail-up-look-wrap');
@@ -2915,6 +2926,24 @@ function setupAdminPortal() {
   const exportBtn = document.getElementById('admin-export-json');
   const importInput = document.getElementById('admin-import-file');
   const specialUrlInput = document.getElementById('admin-special-url');
+  document.getElementById('admin-social-save')?.addEventListener('click', async () => {
+    const links = {};
+    let bad = '';
+    document.querySelectorAll('[data-social-input]').forEach(inp => {
+      let v = String(inp.value || '').trim();
+      if (v && !/^https?:\/\//i.test(v)) v = 'https://' + v.replace(/^\/+/, '');
+      if (v && !/^https?:\/\/[^\s.]+\.[^\s]+$/i.test(v)) bad = inp.getAttribute('data-social-input');
+      inp.value = v;
+      if (v) links[inp.getAttribute('data-social-input')] = v;
+    });
+    if (bad) { notify(`Pautan ${bad} tidak sah. Semak semula.`); return; }
+    const res = await saveSocialLinksToDb(links);
+    renderSocialLinks();
+    if (res.ok) notify('Pautan media sosial disimpan.');
+    else if (res.error === 'column_missing') notify('Dipaparkan di peranti ini sahaja. Jalankan migration add_social_links di Supabase supaya disimpan.');
+    else notify('Pautan dikemaskini di paparan, tetapi gagal disimpan ke database.');
+  });
+
   const copyLinkBtn = document.getElementById('admin-copy-link');
   const topTitleEl = document.getElementById('admin-topbar-section');
   const topDescEl = document.getElementById('admin-topbar-desc');
@@ -2961,6 +2990,7 @@ function setupAdminPortal() {
   let custSearch = '';
   const expandedProdIds = new Set();
   const selectedProductIds = new Set();
+  const selectedLooks = new Set();
   const expandedLookIndices = new Set();
   const expandedCustKeys = new Set();
   let isDirty = false;
@@ -3021,6 +3051,20 @@ function setupAdminPortal() {
   const confirmMessage = document.getElementById('admin-confirm-message');
   const confirmList = document.getElementById('admin-confirm-list');
   const closeBulkConfirm = () => { if (confirmModal) confirmModal.hidden = true; };
+  const setBulkConfirmMode = (mode) => {
+    const isLooks = mode === 'looks';
+    if (confirmModal) confirmModal.dataset.mode = mode;
+    const titleEl = document.getElementById('admin-confirm-title');
+    const noteEl = document.getElementById('admin-confirm-note');
+    const btnEl = document.getElementById('admin-confirm-btn');
+    if (titleEl) titleEl.textContent = isLooks ? 'Padam outfit dipilih?' : 'Padam item dipilih?';
+    if (noteEl) noteEl.textContent = isLooks
+      ? 'Outfit akan dikeluarkan dari senarai. Tekan "Simpan & Terbit" untuk kekalkan perubahan.'
+      : 'Item ini akan dikeluarkan daripada inventori dan pangkalan data.';
+    if (btnEl) btnEl.textContent = isLooks ? 'Padam outfit' : 'Padam item';
+    const eyebrowEl = confirmModal?.querySelector('.admin-confirm-eyebrow');
+    if (eyebrowEl) eyebrowEl.textContent = isLooks ? 'Sahkan padam' : 'Tindakan kekal';
+  };
 
   const notify = (msg, isError = false) => {
     if (dialog.open && adminToastEl) {
@@ -3104,8 +3148,16 @@ function setupAdminPortal() {
     if (activeAdminTab === 'products') renderAdminProducts();
     if (activeAdminTab === 'videos') renderAdminVideos();
     if (activeAdminTab === 'orders') renderAdminOrders();
-    if (activeAdminTab === 'customers') renderAdminCustomers();
+    if (activeAdminTab === 'customers') {
+      renderAdminCustomers();
+      // tarik senarai ahli terkini dari database (termasuk yang baru daftar di peranti lain)
+      refreshMembersFromDb().then(ok => { if (ok && activeAdminTab === 'customers') { renderAdminCustomers(); updateSidebarCounts(); } });
+    }
     if (activeAdminTab === 'sales') renderAdminSales();
+    if (activeAdminTab === 'settings') {
+      const links = getStoreConfigCache()?.socialLinks || {};
+      document.querySelectorAll('[data-social-input]').forEach(inp => { if (document.activeElement !== inp) inp.value = links[inp.getAttribute('data-social-input')] || ''; });
+    }
     if (activeAdminTab === 'offers') renderAdminOffers();
   }
 
@@ -3473,7 +3525,7 @@ function setupAdminPortal() {
       <span class="admin-picker-thumb"><img src="${esc(prod.image)}" alt="${esc(prod.name)}" loading="lazy"></span>
       <span class="admin-picker-meta">
         <span class="admin-picker-name">${esc(prod.name)}</span>
-        <span class="admin-picker-sub">${esc(catLabel)} · ${money(getSalePrice(prod))}${d > 0 ? ` (-${d}%)` : ''}</span>
+        <span class="admin-picker-sub">${prod.code ? `<b class="sahira-code">${esc(prod.code)}</b> · ` : ''}${esc(catLabel)} · ${money(getSalePrice(prod))}${d > 0 ? ` (-${d}%)` : ''}</span>
       </span>
       <svg class="admin-picker-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
     `;
@@ -3495,12 +3547,13 @@ function setupAdminPortal() {
         ${!activeVal ? '<span class="admin-picker-opt-check" aria-hidden="true">✓</span>' : ''}
       </button>
     ` : '';
+    ensureConfigCodes(workingConfig);
     const itemRows = workingConfig.items.map(it => {
       const catLabel = getCategoryDef(it.category).label;
       const isSel = it.id === activeVal;
       const st = Math.max(0, Number(it.stock ?? 0));
       const disc = clampDiscount(it.discount);
-      return `<button type="button" class="admin-picker-opt${isSel ? ' is-selected' : ''}" data-picker-choose="${esc(it.id)}" data-search-text="${esc(`${it.name} ${catLabel} ${it.type}`.toLowerCase())}"><span class="admin-picker-opt-img"><img src="${esc(it.image)}" alt="" loading="lazy"></span><span class="admin-picker-opt-info"><span class="admin-picker-opt-name">${esc(it.name)}</span><span class="admin-picker-opt-sub">${esc(catLabel)} · ${money(getSalePrice(it))}${disc > 0 ? ` (-${disc}%)` : ''} · Stok ${st}</span></span>${isSel ? '<span class="admin-picker-opt-check" aria-hidden="true">✓</span>' : ''}</button>`;
+      return `<button type="button" class="admin-picker-opt${isSel ? ' is-selected' : ''}" data-picker-choose="${esc(it.id)}" data-search-text="${esc(`${it.code || ''} ${String(it.code || '').replace('-', '')} ${it.name} ${catLabel} ${it.type} ${it.brand || ''} ${it.color || ''}`.toLowerCase())}"><span class="admin-picker-opt-img"><img src="${esc(it.image)}" alt="" loading="lazy"></span><span class="admin-picker-opt-info"><span class="admin-picker-opt-name">${esc(it.name)}</span><span class="admin-picker-opt-sub">${it.code ? `<b class="sahira-code">${esc(it.code)}</b> · ` : ''}${esc(catLabel)} · ${money(getSalePrice(it))}${disc > 0 ? ` (-${disc}%)` : ''} · Stok ${st}</span></span>${isSel ? '<span class="admin-picker-opt-check" aria-hidden="true">✓</span>' : ''}</button>`;
     }).join('');
     list.innerHTML = emptyRow + itemRows;
     list.dataset.ready = 'true';
@@ -3522,7 +3575,7 @@ function setupAdminPortal() {
           ${renderProductPickerTriggerContent(selProd)}
         </button>
         <div class="admin-picker-menu" hidden>
-          <div class="admin-picker-search-wrap"><input type="search" class="admin-picker-search" data-picker-search placeholder="Cari nama atau kategori..."></div>
+          <div class="admin-picker-search-wrap"><input type="search" class="admin-picker-search" data-picker-search placeholder="Cari kod (SPO-0012), nama atau kategori..."></div>
           <div class="admin-picker-list" role="listbox"></div>
         </div>
       </div>
@@ -3619,6 +3672,9 @@ function setupAdminPortal() {
     return `
       <div class="admin-look-card${isExpanded ? ' is-expanded' : ''}" data-look-idx="${i}" data-active-pin="0">
         <div class="admin-look-summary-bar">
+          <label class="admin-prod-select-wrap admin-look-select-wrap" title="Pilih ${esc(look.name)}">
+            <input type="checkbox" class="admin-look-select" data-look-select="${i}" ${selectedLooks.has(look) ? 'checked' : ''} aria-label="Pilih ${esc(look.name)}">
+          </label>
           <button type="button" class="admin-look-summary-trigger" data-look-toggle="${i}" aria-expanded="${isExpanded}">
             <div class="admin-look-summary-thumb">
               <img src="${esc(look.src)}" alt="${esc(look.name)}" id="look-summary-img-${i}">
@@ -3626,6 +3682,7 @@ function setupAdminPortal() {
             <div class="admin-look-summary-info">
               <div class="admin-look-summary-top">
                 <span class="admin-look-num-pill">LOOK ${String(i + 1).padStart(2, '0')}</span>
+                ${look.code ? `<span class="sahira-code-pill" title="Kod outfit">${esc(look.code)}</span>` : ''}
                 <strong data-look-summary-name="${i}">${esc(look.name)}</strong>
                 <span class="admin-look-pin-pill" data-look-summary-pins="${i}">${slotCount}/${MAX_LOOK_PINS} Pin</span>
                 <span class="admin-prod-price-pill" data-look-summary-price="${i}">Bundle ${money(stats.bundleTotal)}</span>
@@ -3792,6 +3849,26 @@ function setupAdminPortal() {
     }
   }
 
+  function updateLookSelectionControls() {
+    // buang pilihan untuk outfit yang dah tiada (cth. selepas import CSV)
+    Array.from(selectedLooks).forEach(look => { if (!workingConfig.looks.includes(look)) selectedLooks.delete(look); });
+    const selectAll = document.getElementById('admin-look-select-all');
+    const bulkDelete = document.getElementById('admin-look-bulk-delete');
+    const visible = Array.from(dialog.querySelectorAll('.admin-look-select'))
+      .map(input => workingConfig.looks[parseInt(input.dataset.lookSelect, 10)])
+      .filter(Boolean);
+    const selectedVisible = visible.filter(look => selectedLooks.has(look));
+    if (selectAll) {
+      selectAll.checked = visible.length > 0 && selectedVisible.length === visible.length;
+      selectAll.indeterminate = selectedVisible.length > 0 && selectedVisible.length < visible.length;
+      selectAll.disabled = visible.length === 0;
+    }
+    if (bulkDelete) {
+      bulkDelete.disabled = selectedLooks.size === 0;
+      bulkDelete.textContent = selectedLooks.size ? `Padam dipilih (${selectedLooks.size})` : 'Padam dipilih';
+    }
+  }
+
   function renderAdminLooks() {
     updateSidebarCounts();
     populateNewLookProductSelects();
@@ -3799,19 +3876,22 @@ function setupAdminPortal() {
     if (!container) return;
     const scrollWrap = dialog.querySelector('.admin-main-scroll');
     const prevScroll = scrollWrap ? scrollWrap.scrollTop : 0;
+    ensureConfigCodes(workingConfig);
     const q = lookSearch.trim().toLowerCase();
     const filtered = workingConfig.looks
       .map((look, i) => ({ look, i }))
-      .filter(({ look }) => !q || look.name.toLowerCase().includes(q) || (look.desc || '').toLowerCase().includes(q));
+      .filter(({ look }) => !q || String(look.code || '').toLowerCase().replace('-', '').includes(q.replace('-', '')) || look.name.toLowerCase().includes(q) || (look.desc || '').toLowerCase().includes(q));
 
     if (!filtered.length) {
       container.innerHTML = '<div class="admin-empty-box">Tiada outfit sepadan dengan carian anda.</div>';
       updateLookExpandAllBtn();
+      updateLookSelectionControls();
       return;
     }
 
     container.innerHTML = filtered.map(({ look, i }) => renderSingleLookCardHtml(look, i)).join('');
     updateLookExpandAllBtn();
+    updateLookSelectionControls();
     if (scrollWrap) scrollWrap.scrollTop = prevScroll;
   }
 
@@ -3876,6 +3956,7 @@ function setupAdminPortal() {
       bulkDelete.disabled = selectedProductIds.size === 0;
       bulkDelete.textContent = selectedProductIds.size ? `Padam dipilih (${selectedProductIds.size})` : 'Padam dipilih';
     }
+    dialog.querySelectorAll('[data-prod-bulk-condition]').forEach(b => { b.disabled = selectedProductIds.size === 0; });
   }
 
   function renderAdminProducts() {
@@ -3884,11 +3965,12 @@ function setupAdminPortal() {
     if (!container) return;
     const scrollWrap = dialog.querySelector('.admin-main-scroll');
     const prevScroll = scrollWrap ? scrollWrap.scrollTop : 0;
+    ensureConfigCodes(workingConfig);
     const q = prodSearch.trim().toLowerCase();
     const filtered = workingConfig.items
       .map((item, i) => ({ item, i }))
       .filter(({ item }) => {
-        if (q && !item.name.toLowerCase().includes(q) && !(item.type || '').toLowerCase().includes(q)) return false;
+        if (q && !(String(item.code || '').toLowerCase().replace('-', '').includes(q.replace('-', ''))) && !item.name.toLowerCase().includes(q) && !(item.type || '').toLowerCase().includes(q) && !String(item.brand || '').toLowerCase().includes(q) && !String(item.color || '').toLowerCase().includes(q)) return false;
         const st = Number(item.stock ?? 0);
         if (CATEGORY_MAP[prodFilter]) return normalizeCategory(item.category) === prodFilter;
         if (prodFilter === 'low') return st > 0 && st <= 5;
@@ -3924,6 +4006,7 @@ function setupAdminPortal() {
             </div>
             <div class="admin-prod-summary-info">
               <div class="admin-prod-summary-top">
+                ${item.code ? `<span class="sahira-code-pill" title="Kod item">${esc(item.code)}</span>` : ''}
                 <strong data-prod-summary-name="${i}">${esc(item.name)}</strong>
                 <span class="admin-prod-cat-pill" data-prod-summary-cat="${i}">${esc(getCategoryDef(cat).label)}</span>
                 <span class="admin-prod-price-pill" data-prod-summary-price="${i}">${formatItemPriceHtml(item)}</span>
@@ -3997,6 +4080,31 @@ function setupAdminPortal() {
                   ${buildSizeChipsHtml(activeSizes, cat, 'data-size-toggle', i)}
                 </div>
                 <input type="text" class="admin-input-text" data-prod-field="sizes" data-idx="${i}" value="${esc(activeSizes.join(', '))}" placeholder="Contoh: S, M, L atau Free Size">
+              </div>
+            </div>
+            <div class="admin-attr-grid">
+              <div class="admin-form-group">
+                <label>Kondisi</label>
+                <select class="admin-input-text" data-prod-field="condition" data-idx="${i}">
+                  <option value="New" ${item.isNew ? 'selected' : ''}>New</option>
+                  <option value="Used" ${item.isNew ? '' : 'selected'}>Used</option>
+                </select>
+              </div>
+              <div class="admin-form-group">
+                <label>Warna</label>
+                <input type="text" class="admin-input-text" data-prod-field="color" data-idx="${i}" value="${esc(item.color || '')}" list="sahira-attr-color" placeholder="Cth: Coklat">
+              </div>
+              <div class="admin-form-group">
+                <label>Jenama</label>
+                <input type="text" class="admin-input-text" data-prod-field="brand" data-idx="${i}" value="${esc(item.brand || '')}" list="sahira-attr-brand" placeholder="Cth: Coach">
+              </div>
+              <div class="admin-form-group">
+                <label>Bahan</label>
+                <input type="text" class="admin-input-text" data-prod-field="material" data-idx="${i}" value="${esc(item.material || '')}" list="sahira-attr-material" placeholder="Cth: Kulit">
+              </div>
+              <div class="admin-form-group">
+                <label>Gaya</label>
+                <input type="text" class="admin-input-text" data-prod-field="style" data-idx="${i}" value="${esc(item.style || '')}" list="sahira-attr-style" placeholder="Cth: Tote">
               </div>
             </div>
             <div class="admin-form-row-2">
@@ -4122,11 +4230,51 @@ function setupAdminPortal() {
     }
   }
 
+  // Ubah stok produk (dalam kedua-dua konfigurasi aktif & draf admin) dan simpan
+  const adjustProductStock = (itemId, delta) => {
+    let after = null;
+    [activeConfig, workingConfig].forEach(cfg => {
+      const it = cfg?.items?.find(x => x.id === itemId);
+      if (it) { it.stock = Math.max(0, Number(it.stock ?? 0) + delta); after = it.stock; }
+    });
+    return after;
+  };
+  const persistStockChange = () => {
+    saveProductsToDb(activeConfig.items);
+    window.HomeView?.render?.();
+    window.OrbitGallery?.render?.();
+  };
+  // Tolak stok untuk semua item yang sudah dibayar tetapi belum ditolak dalam tempahan ini
+  function applyOrderStockDeduction(orderId) {
+    const ord = window.SahiraLockOrders?.getOrders().find(o => o.id === orderId);
+    if (!ord) return;
+    const done = [];
+    ord.items.forEach((it, idx) => {
+      if (it.status !== 'paid' || it.stockDeducted) return;
+      const left = adjustProductStock(it.id, -it.qty);
+      window.SahiraLockOrders.markItemStockDeducted(orderId, idx, true);
+      if (left !== null) done.push(`${it.name} (baki ${left})`);
+    });
+    if (done.length) {
+      persistStockChange();
+      notify(`Bayaran disahkan. Stok ditolak: ${done.join(', ')}.`);
+    }
+  }
+  // Pulangkan stok bila status "paid" dibatalkan
+  function restoreOrderItemStock(orderId, itemIdx) {
+    const ord = window.SahiraLockOrders?.getOrders().find(o => o.id === orderId);
+    const it = ord?.items?.[itemIdx];
+    if (!it || !it.stockDeducted) return;
+    adjustProductStock(it.id, it.qty);
+    window.SahiraLockOrders.markItemStockDeducted(orderId, itemIdx, false);
+    persistStockChange();
+  }
+
   function renderAdminOrders() {
     updateSidebarCounts();
     const waInput = document.getElementById('admin-wa-number');
     if (waInput && document.activeElement !== waInput) {
-      waInput.value = workingConfig.whatsappNumber || activeConfig.whatsappNumber || '';
+      waInput.value = workingConfig.whatsappNumber || activeConfig.whatsappNumber || DEFAULT_BOUTIQUE_WA;
     }
     const kpiEl = document.getElementById('admin-orders-kpi');
     const container = document.getElementById('admin-orders-container');
@@ -4266,6 +4414,7 @@ function setupAdminPortal() {
             <div class="admin-order-head-actions">
               <span class="admin-pay-badge ${headStatusClass}">${headStatusText}</span>
               ${lockedLeft > 0 ? `<button type="button" class="admin-btn paid-btn admin-btn-xs" data-order-mark-all-paid="${esc(ord.id)}">Semua Complete Payment</button>` : ''}
+              ${ord.items.some(it => it.status !== 'unlocked') ? `<button type="button" class="admin-btn secondary admin-btn-xs" data-order-cancel="${esc(ord.id)}" title="Unlock semua item & pulangkan stok">Batal Tempahan</button>` : ''}
               <button type="button" class="admin-btn danger admin-btn-xs" data-order-del="${esc(ord.id)}">Padam</button>
             </div>
           </div>
@@ -4302,7 +4451,7 @@ function setupAdminPortal() {
                     <span class="admin-pay-badge ${badgeClass}">${badgeText}</span>
                     ${buttonsHtml}
                     ${isPaid && catItem && !it.stockDeducted ? `<button type="button" class="admin-btn secondary admin-btn-xs" data-order-item-deduct="${esc(ord.id)}" data-item-idx="${idx}">Tolak Stok (-${it.qty})</button>` : ''}
-                    ${it.stockDeducted ? '<span class="admin-order-time">Stok ditolak ✓</span>' : ''}
+                    ${it.stockDeducted ? '<span class="admin-order-time">Stok ditolak automatik ✓</span>' : (!isPaid && !isUnlocked ? `<span class="admin-order-time">Stok ditahan ${it.qty} unit</span>` : '')}
                   </div>
                 </div>
               `;
@@ -4320,8 +4469,10 @@ function setupAdminPortal() {
     const catalogMap = Object.fromEntries((workingConfig.items || []).map(it => [it.id, it]));
     const byKey = new Map();
 
-    const makeRecord = ({ key, name, phone, phoneNorm, isRegistered, joinedAt, lastActivityAt }) => ({
+    const makeRecord = ({ key, name, phone, phoneNorm, isRegistered, joinedAt, lastActivityAt, tier = 'member', vipSince = null }) => ({
       key,
+      tier,
+      vipSince,
       name: name || 'Pelanggan Sahira',
       phone: phone || '',
       phoneNorm: phoneNorm || '',
@@ -4352,7 +4503,9 @@ function setupAdminPortal() {
           phoneNorm: pNorm,
           isRegistered: true,
           joinedAt: m.createdAt,
-          lastActivityAt: m.lastLoginAt || m.createdAt
+          lastActivityAt: m.lastLoginAt || m.createdAt,
+          tier: m.tier,
+          vipSince: m.vipSince
         }));
       }
     });
@@ -4410,7 +4563,7 @@ function setupAdminPortal() {
       const topCatEntry = Object.entries(rec.categoryCounts).sort((a, b) => b[1] - a[1])[0];
       let segment = { key: 'member', label: 'Ahli Berdaftar', cls: 'is-member' };
       if (rec.paidUnits >= 2 || rec.paidValue >= 200) {
-        segment = { key: 'vip', label: 'Pembeli Aktif / VIP', cls: 'is-vip' };
+        segment = { key: 'vip', label: 'Pembeli Aktif', cls: 'is-vip' };
       } else if (rec.paidUnits > 0 && rec.lockedUnits === 0) {
         segment = { key: 'paid', label: 'Complete Payment ✓', cls: 'is-vip' };
       } else if (rec.lockedUnits > 0) {
@@ -4546,6 +4699,7 @@ function setupAdminPortal() {
         if (custFilter === 'locked') return c.lockedUnits > 0;
         if (custFilter === 'unlocked') return c.unlockedUnits > 0;
         if (custFilter === 'registered') return c.isRegistered;
+        if (custFilter === 'vipmember') return c.tier === 'vip';
         return true;
       })
       .sort((a, b) => {
@@ -4556,7 +4710,12 @@ function setupAdminPortal() {
       });
 
     if (!filtered.length) {
-      container.innerHTML = '<div class="admin-empty-box">Tiada profil pelanggan sepadan buat masa ini. Pelanggan yang log masuk atau menghantar Lock Item akan dipantau automatik di sini.</div>';
+      const emptyMsg = custFilter === 'vipmember'
+        ? 'Belum ada Ahli VIP. Tekan <strong>Ahli Berdaftar</strong>, kemudian tekan <strong>☆ Jadikan VIP</strong> pada pelanggan yang dipilih.'
+        : custFilter === 'registered'
+          ? 'Belum ada ahli berdaftar. Pelanggan yang daftar dengan Nama &amp; No. Telefon (butang <strong>Masuk</strong>) akan muncul di sini.'
+          : 'Tiada profil pelanggan sepadan buat masa ini. Pelanggan yang daftar (Nama &amp; No. Telefon) atau menghantar Lock Item akan dipantau automatik di sini.';
+      container.innerHTML = `<div class="admin-empty-box">${emptyMsg}</div>`;
       return;
     }
 
@@ -4579,7 +4738,7 @@ function setupAdminPortal() {
                 <div class="admin-cust-name-row">
                   <strong>${esc(c.name)}</strong>
                   <span class="admin-seg-badge ${c.segment.cls}">${esc(c.segment.label)}</span>
-                  ${c.isRegistered ? '<span class="admin-pay-badge is-paid">Ahli Berdaftar</span>' : '<span class="admin-pay-badge">Tempahan WA</span>'}
+                  ${c.tier === 'vip' ? '<span class="vip-badge is-admin" title="Ahli VIP">★ VIP</span>' : (c.isRegistered ? '<span class="admin-pay-badge is-paid">Ahli Berdaftar</span>' : '<span class="admin-pay-badge">Tempahan WA</span>')}
                 </div>
                 <div class="admin-cust-sub">
                   <span>No. Tel: <strong>${esc(c.phone || 'Tiada no.')}</strong></span>
@@ -4594,6 +4753,9 @@ function setupAdminPortal() {
               <div class="admin-cust-metric-pill"><span>Auto-Unlock</span><strong>${c.unlockedUnits}u</strong></div>
               <div class="admin-cust-metric-pill"><span>Penukaran</span><strong>${c.conversionRate}%</strong></div>
               ${waHref ? `<a href="${esc(waHref)}" target="_blank" rel="noopener noreferrer" class="admin-order-phone-link" title="Hantar WhatsApp Follow-Up">WhatsApp ↗</a>` : ''}
+              ${c.isRegistered && c.phoneNorm ? (c.tier === 'vip'
+                ? `<button type="button" class="admin-btn secondary admin-btn-xs admin-vip-btn is-on" data-cust-vip="${esc(c.phoneNorm)}" data-cust-vip-to="member" data-cust-vip-name="${esc(c.name)}" title="Turunkan ke Ahli Berdaftar">★ VIP · Buang</button>`
+                : `<button type="button" class="admin-btn secondary admin-btn-xs admin-vip-btn" data-cust-vip="${esc(c.phoneNorm)}" data-cust-vip-to="vip" data-cust-vip-name="${esc(c.name)}" title="Naik taraf ke VIP">☆ Jadikan VIP</button>`) : ''}
               <button type="button" class="admin-btn secondary admin-btn-xs" data-cust-toggle="${esc(c.key)}" aria-expanded="${isExpanded}">${isExpanded ? 'Tutup' : 'Detail'}</button>
             </div>
           </div>
@@ -4789,6 +4951,15 @@ function setupAdminPortal() {
 
   let offerFilter = 'all';
   let offerSearch = '';
+  const expandedOfferIdx = new Set();
+  const updateOfferExpandAllBtn = () => {
+    const btn = document.getElementById('admin-offer-expand-all');
+    if (!btn) return;
+    const ids = Array.from(dialog.querySelectorAll('[data-offer-card]')).map(el => Number(el.dataset.offerCard));
+    const allOpen = ids.length > 0 && ids.every(i => expandedOfferIdx.has(i));
+    btn.textContent = allOpen ? 'Minimize Semua' : 'Kembang Semua';
+    btn.dataset.state = allOpen ? 'open' : 'closed';
+  };
   const OFFER_TYPE_LABELS = { flash_sale: 'Flash Sale', clearance: 'Clearance', member: 'Member Offer' };
   const OFFER_QUICK = [['1j', 3600e3, '+1 Jam'], ['6j', 6 * 3600e3, '+6 Jam'], ['24j', 24 * 3600e3, '+24 Jam'], ['3h', 3 * 86400e3, '+3 Hari'], ['7h', 7 * 86400e3, '+7 Hari']];
   const offerStatus = it => isOfferActive(it) ? 'active' : (it.offerEnabled && it.offerEndsAt ? 'expired' : 'none');
@@ -4838,11 +5009,13 @@ function setupAdminPortal() {
     });
     if (!rows.length) {
       wrap.innerHTML = '<div class="admin-empty-box">Tiada item sepadan dengan carian atau tapisan ini.</div>';
+      updateOfferExpandAllBtn();
       return;
     }
     wrap.innerHTML = rows.map(({ it, i }) => {
       const st = offerStatus(it);
-      return `<article class="admin-offer-card is-${st}${it.offerEnabled ? ' is-on' : ''}" data-offer-card="${i}">
+      const open = expandedOfferIdx.has(i);
+      return `<article class="admin-offer-card is-${st}${it.offerEnabled ? ' is-on' : ''}${open ? ' is-expanded' : ''}" data-offer-card="${i}">
         <img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy">
         <div class="admin-offer-card-body">
           <div class="admin-offer-card-head">
@@ -4856,8 +5029,13 @@ function setupAdminPortal() {
                 <input type="checkbox" data-offer-field="offerEnabled" data-idx="${i}" ${it.offerEnabled ? 'checked' : ''}>
                 <span aria-hidden="true"></span><em>${it.offerEnabled ? 'Aktif' : 'Off'}</em>
               </label>
+              <button type="button" class="admin-look-toggle-btn admin-offer-toggle-btn" data-offer-expand="${i}" aria-expanded="${open}" title="${open ? 'Minimize' : 'Edit offer'}">
+                <span>${open ? 'Tutup' : 'Edit'}</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
             </div>
           </div>
+          <div class="admin-offer-detail"${open ? '' : ' hidden'}>
           <div class="admin-offer-fields">
             <label class="admin-form-group"><span>Jenis Offer</span>
               <select class="admin-input-text" data-offer-field="offerType" data-idx="${i}">
@@ -4873,9 +5051,11 @@ function setupAdminPortal() {
             ${OFFER_QUICK.map(([k, , l]) => `<button type="button" class="admin-offer-chip" data-offer-quick="${k}" data-idx="${i}">${l}</button>`).join('')}
             ${st === 'active' ? `<button type="button" class="admin-offer-chip is-danger" data-offer-stop="${i}">Tamatkan Sekarang</button>` : ''}
           </div>
+          </div>
         </div>
       </article>`;
     }).join('');
+    updateOfferExpandAllBtn();
   }
 
   function refreshOfferCard(idx) {
@@ -4883,7 +5063,7 @@ function setupAdminPortal() {
     const card = dialog.querySelector(`[data-offer-card="${idx}"]`);
     if (!it || !card) return;
     const st = offerStatus(it);
-    card.className = `admin-offer-card is-${st}${it.offerEnabled ? ' is-on' : ''}`;
+    card.className = `admin-offer-card is-${st}${it.offerEnabled ? ' is-on' : ''}${expandedOfferIdx.has(idx) ? ' is-expanded' : ''}`;
     const statusEl = card.querySelector(`[data-offer-status="${idx}"]`);
     const previewEl = card.querySelector(`[data-offer-preview="${idx}"]`);
     if (statusEl) statusEl.innerHTML = offerStatusHtml(it);
@@ -5173,6 +5353,8 @@ function setupAdminPortal() {
       return;
     }
     adminSessionUnlocked = true;
+    (window as any).SahiraAdminPreview = true; // admin boleh pratonton Hand Rail Pro walaupun Coming Soon
+    document.body.classList.add('is-admin-session'); // tunjuk butang khas admin (cth: Post Video)
     adminLoginDialog?.close();
     openAdmin(pendingAdminTab || 'overview');
     notify('Log masuk Admin berjaya.');
@@ -5199,6 +5381,8 @@ function setupAdminPortal() {
 
   function lockAdminMode() {
     adminSessionUnlocked = false;
+    (window as any).SahiraAdminPreview = false;
+    document.body.classList.remove('is-admin-session');
     if (floatingBtn) floatingBtn.hidden = true;
     closeAdmin();
     try {
@@ -5234,6 +5418,34 @@ function setupAdminPortal() {
       if (act === 'new-look') { switchAdminTab('looks'); document.getElementById('admin-new-look-form').hidden = false; }
       if (act === 'new-product') { switchAdminTab('products'); document.getElementById('admin-new-prod-form').hidden = false; renderNewProdSizeChips(); }
       if (act === 'new-video') { switchAdminTab('videos'); document.getElementById('admin-new-video-form').hidden = false; }
+      return;
+    }
+
+    const offerExpandBtn = e.target.closest('[data-offer-expand]');
+    if (offerExpandBtn) {
+      const idx = Number(offerExpandBtn.dataset.offerExpand);
+      const card = offerExpandBtn.closest('[data-offer-card]');
+      const open = !expandedOfferIdx.has(idx);
+      if (open) expandedOfferIdx.add(idx); else expandedOfferIdx.delete(idx);
+      if (card) {
+        card.classList.toggle('is-expanded', open);
+        const detail = card.querySelector('.admin-offer-detail');
+        if (detail) detail.hidden = !open;
+        offerExpandBtn.setAttribute('aria-expanded', String(open));
+        offerExpandBtn.title = open ? 'Minimize' : 'Edit offer';
+        const label = offerExpandBtn.querySelector('span');
+        if (label) label.textContent = open ? 'Tutup' : 'Edit';
+      }
+      updateOfferExpandAllBtn();
+      return;
+    }
+
+    const offerExpandAll = e.target.closest('#admin-offer-expand-all');
+    if (offerExpandAll) {
+      const ids = Array.from(dialog.querySelectorAll('[data-offer-card]')).map(el => Number(el.dataset.offerCard));
+      const closeAll = offerExpandAll.dataset.state === 'open';
+      ids.forEach(i => { if (closeAll) expandedOfferIdx.delete(i); else expandedOfferIdx.add(i); });
+      renderAdminOffers();
       return;
     }
 
@@ -5324,6 +5536,57 @@ function setupAdminPortal() {
       return;
     }
 
+    const lookSelect = e.target.closest('[data-look-select]');
+    if (lookSelect) {
+      const look = workingConfig.looks[parseInt(lookSelect.dataset.lookSelect, 10)];
+      if (look) {
+        if (lookSelect.checked) selectedLooks.add(look);
+        else selectedLooks.delete(look);
+        updateLookSelectionControls();
+      }
+      return;
+    }
+
+    const selectAllLooks = e.target.closest('#admin-look-select-all');
+    if (selectAllLooks) {
+      dialog.querySelectorAll('.admin-look-select').forEach(input => {
+        const look = workingConfig.looks[parseInt(input.dataset.lookSelect, 10)];
+        if (!look) return;
+        if (selectAllLooks.checked) selectedLooks.add(look);
+        else selectedLooks.delete(look);
+        input.checked = selectAllLooks.checked;
+      });
+      updateLookSelectionControls();
+      return;
+    }
+
+    const bulkDeleteLooks = e.target.closest('#admin-look-bulk-delete');
+    if (bulkDeleteLooks) {
+      const chosen = workingConfig.looks.filter(look => selectedLooks.has(look));
+      if (!chosen.length) return;
+      if (chosen.length >= workingConfig.looks.length) {
+        notify('Simpan sekurang-kurangnya satu outfit.', true);
+        return;
+      }
+      setBulkConfirmMode('looks');
+      if (confirmMessage) confirmMessage.textContent = `${chosen.length} outfit akan dipadam.`;
+      if (confirmList) confirmList.innerHTML = chosen.map(look => `<div>${esc(look.name)}</div>`).join('');
+      if (confirmModal) confirmModal.hidden = false;
+      return;
+    }
+
+    const bulkCond = e.target.closest('[data-prod-bulk-condition]');
+    if (bulkCond) {
+      const toNew = bulkCond.dataset.prodBulkCondition === 'New';
+      let n = 0;
+      workingConfig.items.forEach(it => { if (selectedProductIds.has(it.id)) { it.isNew = toNew; n += 1; } });
+      if (!n) return;
+      setDirty(true);
+      renderAdminProducts();
+      notify(`${n} item ditanda ${toNew ? 'New' : 'Used'}. Tekan "Simpan & Terbit" untuk kekalkan.`);
+      return;
+    }
+
     const productSelect = e.target.closest('[data-prod-select]');
     if (productSelect) {
       const productId = productSelect.dataset.prodSelect;
@@ -5358,6 +5621,7 @@ function setupAdminPortal() {
       const selectedNames = selectedIds.map(id => workingConfig.items.find(item => item.id === id)?.name).filter(Boolean);
       if (confirmMessage) confirmMessage.textContent = `${selectedIds.length} item akan dipadam daripada koleksi anda.`;
       if (confirmList) confirmList.innerHTML = selectedNames.map(name => `<div>${esc(name)}</div>`).join('');
+      setBulkConfirmMode('items');
       if (confirmModal) {
         confirmModal.dataset.selectedIds = JSON.stringify(selectedIds);
         confirmModal.hidden = false;
@@ -5369,6 +5633,27 @@ function setupAdminPortal() {
     if (cancelBulkConfirm) { closeBulkConfirm(); return; }
 
     const confirmBulkDelete = e.target.closest('[data-bulk-confirm]');
+    if (confirmBulkDelete && confirmModal?.dataset.mode === 'looks') {
+      closeBulkConfirm();
+      const toRemove = workingConfig.looks.filter(look => selectedLooks.has(look));
+      if (!toRemove.length) return;
+      const oldLooks = workingConfig.looks;
+      const keptLooks = oldLooks.filter(look => !selectedLooks.has(look));
+      if (!keptLooks.length) { notify('Simpan sekurang-kurangnya satu outfit.', true); return; }
+      // betulkan rujukan reel kepada outfit yang dipadam / beralih kedudukan
+      workingConfig.reels.forEach(r => {
+        const oldLook = oldLooks[r.lookIndex];
+        const newIdx = keptLooks.indexOf(oldLook);
+        r.lookIndex = newIdx >= 0 ? newIdx : 0;
+      });
+      workingConfig.looks = keptLooks;
+      selectedLooks.clear();
+      expandedLookIndices.clear();
+      setDirty(true);
+      renderAdminLooks();
+      notify(`${toRemove.length} outfit dipadam. Tekan "Simpan & Terbit" untuk kekalkan.`);
+      return;
+    }
     if (confirmBulkDelete) {
       const selectedIds = JSON.parse(confirmModal?.dataset.selectedIds || '[]');
       if (!selectedIds.length) { closeBulkConfirm(); return; }
@@ -5482,6 +5767,24 @@ function setupAdminPortal() {
       return;
     }
 
+    const custVipBtn = e.target.closest('[data-cust-vip]');
+    if (custVipBtn) {
+      const targetNorm = custVipBtn.dataset.custVip;
+      const toTier = custVipBtn.dataset.custVipTo === 'vip' ? 'vip' : 'member';
+      const nm = custVipBtn.dataset.custVipName || 'pelanggan ini';
+      if (toTier === 'member' && !confirm(`Buang status VIP untuk ${nm}?`)) return;
+      custVipBtn.disabled = true;
+      setMemberTier(targetNorm, toTier).then(res => {
+        renderAdminCustomers();
+        updateSidebarCounts();
+        window.SahiraAuth?.refresh?.();
+        if (res.ok) notify(toTier === 'vip' ? `${nm} kini Ahli VIP ★` : `Status VIP ${nm} dibuang.`);
+        else if (res.error === 'column_missing') notify('Status VIP ditukar di paparan ini sahaja. Jalankan migration add_member_vip di Supabase supaya disimpan.');
+        else notify('Status VIP ditukar, tetapi gagal disimpan ke database. Cuba lagi.');
+      });
+      return;
+    }
+
     const custDelMemberBtn = e.target.closest('[data-cust-del-member]');
     if (custDelMemberBtn) {
       const targetNorm = custDelMemberBtn.dataset.custDelMember;
@@ -5551,8 +5854,13 @@ function setupAdminPortal() {
       const orderId = toggleOrderItemBtn.dataset.orderItemToggle;
       const itemIdx = parseInt(toggleOrderItemBtn.dataset.itemIdx || '-1', 10);
       const targetStatus = toggleOrderItemBtn.dataset.targetStatus || undefined;
+      const prevItem = window.SahiraLockOrders?.getOrders().find(o => o.id === orderId)?.items?.[itemIdx];
+      const wasDeducted = Boolean(prevItem?.stockDeducted);
       const updated = window.SahiraLockOrders?.toggleItemStatus(orderId, itemIdx, targetStatus);
       if (updated) {
+        // Bayaran disahkan → tolak stok automatik. Dibatalkan → pulangkan stok.
+        if (updated.status === 'paid') applyOrderStockDeduction(orderId);
+        else if (wasDeducted) restoreOrderItemStock(orderId, itemIdx);
         renderAdminOrders();
         updateSidebarCounts();
         window.SahiraAuth?.refresh?.();
@@ -5570,6 +5878,7 @@ function setupAdminPortal() {
     if (markAllPaidBtn) {
       const orderId = markAllPaidBtn.dataset.orderMarkAllPaid;
       if (window.SahiraLockOrders?.markOrderPaid(orderId)) {
+        applyOrderStockDeduction(orderId);
         renderAdminOrders();
         updateSidebarCounts();
         window.SahiraAuth?.refresh?.();
@@ -5580,33 +5889,55 @@ function setupAdminPortal() {
 
     const deductStockBtn = e.target.closest('[data-order-item-deduct]');
     if (deductStockBtn) {
-      const orderId = deductStockBtn.dataset.orderItemDeduct;
-      const itemIdx = parseInt(deductStockBtn.dataset.itemIdx || '-1', 10);
+      applyOrderStockDeduction(deductStockBtn.dataset.orderItemDeduct);
+      renderAdminOrders();
+      updateSidebarCounts();
+      return;
+    }
+
+    const cancelOrderBtn = e.target.closest('[data-order-cancel]');
+    if (cancelOrderBtn) {
+      const orderId = cancelOrderBtn.dataset.orderCancel;
       const ord = window.SahiraLockOrders?.getOrders().find(o => o.id === orderId);
-      const ordItem = ord?.items?.[itemIdx];
-      const catItem = ordItem ? workingConfig.items.find(x => x.id === ordItem.id) : null;
-      if (ordItem && catItem) {
-        catItem.stock = Math.max(0, Number(catItem.stock ?? 0) - ordItem.qty);
-        const activeCatItem = activeConfig.items.find(x => x.id === ordItem.id);
-        if (activeCatItem) activeCatItem.stock = catItem.stock;
-        window.SahiraLockOrders.markItemStockDeducted(orderId, itemIdx);
-        saveAdminConfigToDb(activeConfig);
-        applyConfigToDOM(activeConfig);
-        renderAdminOrders();
-        updateSidebarCounts();
-        notify(`Stok "${catItem.name}" ditolak ${ordItem.qty} unit (Baki: ${catItem.stock}).`);
-      }
+      if (!ord) return;
+      if (!window.confirm(`Batalkan tempahan #${ord.ref}?\n\nSemua item akan di-unlock dan stok dipulangkan supaya pelanggan lain boleh beli.`)) return;
+      let restored = false;
+      ord.items.forEach((it, idx) => {
+        if (it.status === 'unlocked') return;
+        if (it.stockDeducted) { adjustProductStock(it.id, it.qty); window.SahiraLockOrders.markItemStockDeducted(orderId, idx, false); restored = true; }
+        window.SahiraLockOrders.toggleItemStatus(orderId, idx, 'unlocked');
+      });
+      if (restored) saveProductsToDb(activeConfig.items);
+      window.HomeView?.render?.();
+      window.OrbitGallery?.render?.();
+      renderAdminOrders();
+      updateSidebarCounts();
+      window.SahiraAuth?.refresh?.();
+      notify(`Tempahan #${ord.ref} dibatalkan. Item di-unlock & stok tersedia semula.`);
       return;
     }
 
     const delOrderBtn = e.target.closest('[data-order-del]');
     if (delOrderBtn) {
       const orderId = delOrderBtn.dataset.orderDel;
+      const ord = window.SahiraLockOrders?.getOrders().find(o => o.id === orderId);
+      if (!ord) return;
+      if (!window.confirm(`Padam tempahan #${ord.ref}?\n\nItem yang masih di-lock akan di-unlock secara automatik.`)) return;
+      // Item sudah dibayar & stok sudah ditolak: tanya sama ada mahu pulangkan stok
+      const paidDeducted = ord.items.filter(it => it.status === 'paid' && it.stockDeducted);
+      let restored = false;
+      if (paidDeducted.length && window.confirm(`Tempahan ini ada ${paidDeducted.length} item yang SUDAH DIBAYAR (stok sudah ditolak).\n\nPulangkan stok item tersebut juga?\nOK = Ya, pulangkan stok\nCancel = Tidak, stok kekal (item sudah dijual)`)) {
+        paidDeducted.forEach(it => adjustProductStock(it.id, it.qty));
+        restored = true;
+      }
       window.SahiraLockOrders?.deleteOrder(orderId);
+      if (restored) saveProductsToDb(activeConfig.items);
+      window.HomeView?.render?.();
+      window.OrbitGallery?.render?.();
       renderAdminOrders();
       updateSidebarCounts();
       window.SahiraAuth?.refresh?.();
-      notify('Rekod tempahan dipadam.');
+      notify(restored ? `Tempahan #${ord.ref} dipadam. Item di-unlock & stok dipulangkan.` : `Tempahan #${ord.ref} dipadam. Item yang di-lock kini tersedia semula.`);
       return;
     }
 
@@ -6185,6 +6516,7 @@ function setupAdminPortal() {
       const field = t.dataset.prodField;
       const item = workingConfig.items[idx];
       if (!item) return;
+      if (field === 'condition') { item.isNew = t.value !== 'Used'; setDirty(true); return; }
       if (field === 'price') item.price = Math.max(0, parseFloat(t.value) || 0);
       else if (field === 'discount') {
         item.discount = clampDiscount(t.value);
@@ -6351,7 +6683,7 @@ function setupAdminPortal() {
     }
   });
 
-  const productCsvFields = ['id', 'name', 'type', 'category', 'price', 'discount', 'stock', 'sizes', 'image', 'url', 'isNew', 'offerEnabled', 'offerType', 'offerLabel', 'offerDiscount', 'offerEndsAt'];
+  const productCsvFields = ['code', 'id', 'name', 'type', 'category', 'price', 'discount', 'stock', 'sizes', 'image', 'url', 'isNew', 'offerEnabled', 'offerType', 'offerLabel', 'offerDiscount', 'offerEndsAt', 'color', 'brand', 'material', 'style'];
   const csvCell = value => {
     const text = String(value ?? '');
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
@@ -6378,10 +6710,13 @@ function setupAdminPortal() {
     return rows.map(values => Object.fromEntries(headers.map((header, index) => [header, values[index] ?? ''])));
   };
   const csvNumber = (value, fallback = 0) => {
+    // lajur tiada / kosong → kekalkan nilai asal item
+    if (value === undefined || value === null || String(value).trim() === '') return fallback;
     const number = Number(String(value ?? '').replace(/[^\d.-]/g, ''));
     return Number.isFinite(number) ? number : fallback;
   };
   const exportProductsCsv = () => {
+    ensureConfigCodes(workingConfig);
     const lines = [productCsvFields.join(',')];
     workingConfig.items.forEach(item => {
       lines.push(productCsvFields.map(field => csvCell(item[field] ?? '')).join(','));
@@ -6391,12 +6726,17 @@ function setupAdminPortal() {
     const link = document.createElement('a');
     link.href = url;
     link.download = `sahira-stok-item-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    // beri masa pelayar (Safari/Firefox/mobile) mula muat turun sebelum URL dibuang
+    setTimeout(() => { URL.revokeObjectURL(url); link.remove(); }, 4000);
     notify(`${workingConfig.items.length} item berjaya dimuat turun sebagai CSV.`);
   };
-  const lookCsvFields = ['name', 'desc', 'src', 'products', 'pins'];
+  const lookCsvFields = ['code', 'name', 'desc', 'src', 'products', 'pins'];
   const exportLooksCsv = () => {
+    ensureConfigCodes(workingConfig);
     const lines = [lookCsvFields.join(',')];
     workingConfig.looks.forEach(look => {
       lines.push(lookCsvFields.map(field => {
@@ -6410,8 +6750,12 @@ function setupAdminPortal() {
     const link = document.createElement('a');
     link.href = url;
     link.download = `sahira-outfits-runway-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    // beri masa pelayar (Safari/Firefox/mobile) mula muat turun sebelum URL dibuang
+    setTimeout(() => { URL.revokeObjectURL(url); link.remove(); }, 4000);
     notify(`${workingConfig.looks.length} outfit berjaya dimuat turun sebagai CSV.`);
   };
   const importLooksCsv = file => {
@@ -6431,7 +6775,11 @@ function setupAdminPortal() {
         if (!name) return;
         const src = String(row.src || '').trim();
         const desc = String(row.desc || '').trim();
-        const products = String(row.products || '').split('|').map(s => s.trim()).filter(Boolean).filter(id => validIds.has(id));
+        // lajur products boleh guna id item ATAU kod item (cth: SPO-0012|SPO-0031)
+        const codeToId = new Map(workingConfig.items.filter(it => it.code).map(it => [String(it.code).toUpperCase(), it.id]));
+        const products = String(row.products || '').split('|').map(s => s.trim()).filter(Boolean)
+          .map(v => validIds.has(v) ? v : (codeToId.get(v.toUpperCase()) || v)).filter(id => validIds.has(id));
+        const lookCode = String(row.code || '').trim().toUpperCase();
         const finalProds = products.length ? products.slice(0, MAX_LOOK_PINS) : [workingConfig.items[0]?.id].filter(Boolean);
         const pins = String(row.pins || '').split('|').map(pair => {
           const parts = pair.split(',').map(Number);
@@ -6446,9 +6794,10 @@ function setupAdminPortal() {
           lk.srcset = lk.src ? `${lk.src} 640w, ${lk.src} 1080w` : '';
           lk.products = finalProds;
           lk.pins = finalPins;
+          if (lookCode) lk.code = lookCode;
           updated += 1;
         } else {
-          workingConfig.looks.push({ name, desc: desc || name, src: src || '', srcset: src ? `${src} 640w, ${src} 1080w` : '', products: finalProds, pins: finalPins });
+          workingConfig.looks.push({ name, desc: desc || name, src: src || '', srcset: src ? `${src} 640w, ${src} 1080w` : '', products: finalProds, pins: finalPins, ...(lookCode ? { code: lookCode } : {}) });
           added += 1;
         }
         currentIdx += 1;
@@ -6469,12 +6818,18 @@ function setupAdminPortal() {
         return;
       }
       const existingById = new Map(workingConfig.items.map(item => [String(item.id), item]));
+      const existingByCode = new Map(workingConfig.items.filter(item => item.code).map(item => [String(item.code).toUpperCase(), item]));
       let updated = 0;
       let added = 0;
       rows.forEach(row => {
         const name = String(row.name || '').trim();
         if (!name) return;
-        const category = normalizeCategory(row.category || 'apparel');
+        const rowCode = String(row.code || '').trim().toUpperCase();
+        // padankan ikut kod jika lajur id kosong
+        if (!String(row.id || '').trim() && rowCode && existingByCode.has(rowCode)) row.id = existingByCode.get(rowCode).id;
+        const existingCat = existingById.get(String(row.id || '').trim())?.category;
+        // kekalkan kategori asal jika CSV tiada lajur category
+        const category = normalizeCategory(row.category || existingCat || 'apparel');
         const id = String(row.id || '').trim() || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'item'}-${Date.now().toString(36)}-${added}`;
         const current = existingById.get(id);
         const item = current || { id, name, type: 'Sahira Premium Outlet', category, price: 0, discount: 0, stock: 0, sizes: getCategoryDef(category).defaultSizes, image: '', url: '' };
@@ -6494,6 +6849,9 @@ function setupAdminPortal() {
         item.offerDiscount = clampDiscount(csvNumber(row.offerDiscount, item.offerDiscount));
         const offerDate = String(row.offerEndsAt ?? item.offerEndsAt ?? '').trim();
         item.offerEndsAt = offerDate && Number.isFinite(Date.parse(offerDate)) ? new Date(offerDate).toISOString() : null;
+        ['color', 'brand', 'material', 'style'].forEach(f => { if (row[f] !== undefined) item[f] = String(row[f]).trim(); });
+        if (rowCode) item.code = rowCode;
+        if (row.condition !== undefined && String(row.condition).trim()) item.isNew = String(row.condition).trim().toLowerCase() !== 'used';
         if (current) updated += 1;
         else { workingConfig.items.push(item); existingById.set(id, item); added += 1; }
       });
@@ -6528,6 +6886,7 @@ function setupAdminPortal() {
   });
   document.getElementById('admin-add-video-toggle')?.addEventListener('click', () => { newVideoForm.hidden = !newVideoForm.hidden; populateNewVideoLookSelect(); });
   document.getElementById('admin-new-video-cancel')?.addEventListener('click', () => { newVideoForm.hidden = true; });
+  document.getElementById('admin-new-video-cancel-2')?.addEventListener('click', () => { newVideoForm.hidden = true; });
 
   document.getElementById('new-look-file')?.addEventListener('change', async e => {
     const file = e.target.files?.[0];
@@ -6550,7 +6909,7 @@ function setupAdminPortal() {
       .filter(Boolean)
       .slice(0, MAX_LOOK_PINS);
     if (!name || !src) return;
-    const finalProds = prods.length ? prods : [workingConfig.items[0].id];
+    const finalProds = prods.length ? prods : [workingConfig.items[0]?.id].filter(Boolean);
     workingConfig.looks.push({
       name,
       desc: desc || name,
@@ -6638,12 +6997,41 @@ function setupAdminPortal() {
   document.getElementById('new-video-file')?.addEventListener('change', e => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (pendingNewVideoBlob) { try { URL.revokeObjectURL(pendingNewVideoBlob); } catch (_) {} }
     pendingNewVideoBlob = URL.createObjectURL(file);
-    document.getElementById('new-video-url').value = pendingNewVideoBlob;
+    document.getElementById('new-video-url').value = '';
     document.getElementById('new-video-preview-wrap').innerHTML = `<video src="${esc(pendingNewVideoBlob)}" muted loop playsinline autoplay></video><span class="admin-preview-badge">VIDEO</span>`;
+    const chip = document.getElementById('new-video-file-chip');
+    if (chip) {
+      const mb = file.size < 1048576 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / 1048576).toFixed(file.size > 10485760 ? 0 : 1)} MB`;
+      chip.hidden = false;
+      chip.innerHTML = `<span class="admin-file-chip-name" title="${esc(file.name)}">${esc(file.name)}</span><span class="admin-file-chip-size">${mb}</span><button type="button" class="admin-file-chip-x" data-new-video-clear aria-label="Buang video">×</button>`;
+    }
+  });
+  const resetNewVideoMedia = () => {
+    if (pendingNewVideoBlob) { try { URL.revokeObjectURL(pendingNewVideoBlob); } catch (_) {} }
+    pendingNewVideoBlob = '';
+    const fileInp = document.getElementById('new-video-file');
+    if (fileInp) fileInp.value = '';
+    const chip = document.getElementById('new-video-file-chip');
+    if (chip) { chip.hidden = true; chip.innerHTML = ''; }
+    const wrap = document.getElementById('new-video-preview-wrap');
+    if (wrap) wrap.innerHTML = '<span class="admin-video-empty-label">Tiada video<br><small>Pilih fail atau tampal URL</small></span>';
+  };
+  newVideoForm?.addEventListener('click', e => {
+    if (e.target.closest('[data-new-video-clear]')) resetNewVideoMedia();
+  });
+  document.getElementById('new-video-url')?.addEventListener('change', e => {
+    const val = e.target.value.trim();
+    if (!val) return;
+    if (pendingNewVideoBlob) { try { URL.revokeObjectURL(pendingNewVideoBlob); } catch (_) {} pendingNewVideoBlob = ''; }
+    const chip = document.getElementById('new-video-file-chip');
+    if (chip) { chip.hidden = true; chip.innerHTML = ''; }
+    document.getElementById('new-video-preview-wrap').innerHTML = `<video src="${esc(val)}" muted loop playsinline autoplay></video><span class="admin-preview-badge">URL</span>`;
   });
   newVideoForm?.addEventListener('submit', e => {
     e.preventDefault();
+    if (!workingConfig.looks.length) { notify('Tambah sekurang-kurangnya satu outfit dahulu sebelum menambah video.'); return; }
     const lookIndex = parseInt(document.getElementById('new-video-look').value || '0', 10) || 0;
     let handle = document.getElementById('new-video-handle').value.trim() || '@sahirapremiumoutlet';
     if (!handle.startsWith('@')) handle = '@' + handle;
@@ -6669,11 +7057,11 @@ function setupAdminPortal() {
     });
     pendingNewVideoBlob = '';
     newVideoForm.reset();
+    resetNewVideoMedia();
     const nvl = document.getElementById('new-video-look');
     if (nvl) nvl.value = '0';
     populateNewVideoLookSelect();
     newVideoForm.hidden = true;
-    document.getElementById('new-video-preview-wrap').innerHTML = '<span class="admin-video-empty-label">Motion Cut Outfit</span>';
     setDirty(true);
     renderAdminVideos();
     notify('Video Hand Rail Pro ditambah! Tekan "Simpan & Terbit" untuk siar.');
@@ -6691,14 +7079,14 @@ function setupAdminPortal() {
 
   if (resetBtn) {
     resetBtn.addEventListener('click', () => {
-      if (confirm('Kembalikan semua outfit, stok item & video kepada tetapan asal Sahira Premium Outlet?')) {
+      if (confirm('Padam SEMUA outfit, item stok & video Hand Rail dari database? Tindakan ini tidak boleh diundur.')) {
         resetAdminConfigInDb();
         activeConfig = normalizeAdminConfig({ looks: DEFAULT_LOOKS, items: DEFAULT_ITEMS, reels: DEFAULT_REELS });
         workingConfig = normalizeAdminConfig(JSON.parse(JSON.stringify(activeConfig)));
         applyConfigToDOM(activeConfig);
         setDirty(false);
         switchAdminTab(activeAdminTab);
-        notify('Semua data telah dikembalikan ke tetapan asal.');
+        notify('Semua data telah dikosongkan. Sila upload outfit & item baharu.');
       }
     });
   }
@@ -6771,17 +7159,23 @@ function setupAdminPortal() {
   const LOOK_PINS = DEFAULT_LOOKS.map(l => l.pins);
 
   const getProdMeta = prod => {
-    const stock = prod?.stock !== undefined ? Math.max(0, Number(prod.stock) || 0) : 15;
+    const rawStock = prod?.stock !== undefined ? Math.max(0, Number(prod.stock) || 0) : 15;
+    // tolak kuantiti yang sedang di-lock pelanggan lain
+    const reserved = window.SahiraStock?.reserved?.(prod?.id) || 0;
+    const stock = Math.max(0, rawStock - reserved);
     return {
       category: prod?.category || 'apparel',
       isNew: Boolean(prod?.isNew),
       sizes: prod?.sizes || [],
       variants: buildVariantsForItem(prod),
-      stock
+      stock,
+      // habis kerana sedang di-lock (bukan betul-betul habis) → mungkin tersedia semula
+      lockedOut: stock <= 0 && rawStock > 0
     };
   };
 
-  const stockNoteHtml = stock => {
+  const stockNoteHtml = (stock, lockedOut = false) => {
+    if (stock <= 0 && lockedOut) return '<p class="orbit-stock-note is-locked">Sedang di-lock · mungkin tersedia semula dalam 24 jam</p>';
     if (stock <= 0) return '<p class="orbit-stock-note is-out">Habis stok</p>';
     if (stock <= 5) return `<p class="orbit-stock-note is-low">Stok rendah: ${stock} unit</p>`;
     return `<p class="orbit-stock-note">Stok: ${stock} unit</p>`;
@@ -6793,12 +7187,136 @@ function setupAdminPortal() {
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   let currentFilter = 'all';
+  // Penapis atribut Gallery (warna / jenama / bahan / gaya) — boleh pilih lebih dari satu
+  const ATTR_DEFS = [
+    { key: 'condition', label: 'Kondisi' },
+    { key: 'color', label: 'Warna' },
+    { key: 'brand', label: 'Jenama' },
+    { key: 'material', label: 'Bahan' },
+    { key: 'style', label: 'Gaya' }
+  ];
+  const ATTR_SWATCH = {
+    'Hitam': '#1a1918', 'Coklat': '#6b4226', 'Tan / Camel': '#c19a6b', 'Beige': '#e3d3b8', 'Putih / Krim': '#f6f1e6',
+    'Kelabu': '#9a9893', 'Merah': '#c0282d', 'Burgundy / Maroon': '#6d1a2a', 'Pink': '#e88fb0', 'Oren': '#e07b2a',
+    'Emas / Kuning': '#d8b04a', 'Olive': '#6f6b35', 'Hijau': '#3f7d45', 'Teal': '#1f7a7a', 'Biru': '#2f5ea8', 'Ungu': '#7a4a8c',
+    'Pelbagai': 'conic-gradient(#c0282d, #d8b04a, #3f7d45, #2f5ea8, #7a4a8c, #c0282d)'
+  };
+  const attrFilters = { condition: new Set(), color: new Set(), brand: new Set(), material: new Set(), style: new Set() };
+  // Kondisi disimpan sebagai isNew (true = New, false = Used)
+  const attrVal = (it, key) => key === 'condition' ? (it.isNew ? 'New' : 'Used') : String(it[key] || '').trim();
+  let openAttrPanel = null;
+  const attrActiveCount = () => ATTR_DEFS.reduce((n, d) => n + attrFilters[d.key].size, 0);
+  const itemMatchesAttrs = (it, skipKey = null) => ATTR_DEFS.every(d => {
+    if (d.key === skipKey) return true;
+    const sel = attrFilters[d.key];
+    return !sel.size || sel.has(attrVal(it, d.key));
+  });
+  const renderAttrRefine = (catItems) => {
+    const wrap = document.getElementById('orbit-refine');
+    if (!wrap) return;
+    const esc2 = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const active = attrActiveCount();
+    const btns = ATTR_DEFS.map(d => {
+      const n = attrFilters[d.key].size;
+      // kiraan faceted: ikut penapis lain yang aktif
+      const pool = catItems.filter(it => itemMatchesAttrs(it, d.key));
+      const counts = new Map();
+      pool.forEach(it => { const v = attrVal(it, d.key); if (v) counts.set(v, (counts.get(v) || 0) + 1); });
+      attrFilters[d.key].forEach(v => { if (!counts.has(v)) counts.set(v, 0); });
+      if (d.key === 'condition') ['New', 'Used'].forEach(v => { if (!counts.has(v)) counts.set(v, 0); });
+      if (!counts.size) return '';
+      const opts = d.key === 'condition'
+        ? ['New', 'Used'].filter(v => counts.has(v)).map(v => [v, counts.get(v)])
+        : Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const isOpen = openAttrPanel === d.key;
+      return `
+        <div class="orbit-refine-item${isOpen ? ' is-open' : ''}">
+          <button type="button" class="orbit-refine-btn${n ? ' is-active' : ''}" data-attr-toggle="${d.key}" aria-expanded="${isOpen}">
+            <span>${d.label}</span>${n ? `<em>${n}</em>` : ''}
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          ${isOpen ? `
+          <div class="orbit-refine-panel" role="group" aria-label="${d.label}">
+            <div class="orbit-refine-opts${d.key === 'color' ? ' is-color' : ''}">
+              ${opts.map(([v, c]) => {
+                const on = attrFilters[d.key].has(v);
+                const sw = d.key === 'color' ? `<span class="orbit-swatch" style="background:${ATTR_SWATCH[v] || '#ccc'}"></span>` : '';
+                return `<button type="button" class="orbit-refine-opt${on ? ' is-on' : ''}" data-attr-opt="${d.key}" data-attr-val="${esc2(v)}" aria-pressed="${on}" ${c === 0 && !on && d.key !== 'condition' ? 'disabled' : ''}>${sw}<span class="orbit-refine-opt-lbl">${esc2(v)}</span><span class="orbit-refine-opt-n">${c}</span></button>`;
+              }).join('')}
+            </div>
+            <div class="orbit-refine-panel-foot">
+              <button type="button" class="orbit-refine-link" data-attr-clear="${d.key}" ${n ? '' : 'disabled'}>Kosongkan</button>
+              <button type="button" class="orbit-refine-done" data-attr-toggle="${d.key}">Siap</button>
+            </div>
+          </div>` : ''}
+        </div>`;
+    }).join('');
+    const chips = ATTR_DEFS.flatMap(d => Array.from(attrFilters[d.key]).map(v =>
+      `<button type="button" class="orbit-refine-chip" data-attr-opt="${d.key}" data-attr-val="${esc2(v)}" aria-label="Buang penapis ${esc2(v)}">${d.key === 'color' ? `<span class="orbit-swatch" style="background:${ATTR_SWATCH[v] || '#ccc'}"></span>` : ''}${esc2(v)}<span aria-hidden="true">×</span></button>`
+    )).join('');
+    wrap.innerHTML = `
+      <div class="orbit-refine-bar">
+        <span class="orbit-refine-label">Tapis</span>
+        <div class="orbit-refine-btns">${btns}</div>
+        ${active ? `<button type="button" class="orbit-refine-link orbit-refine-reset" data-attr-reset>Reset semua</button>` : ''}
+      </div>
+      ${active ? `<div class="orbit-refine-chips">${chips}</div>` : ''}`;
+  };
+  const fillAttrDatalists = (items) => {
+    ATTR_DEFS.forEach(d => {
+      if (d.key === 'condition') return;
+      const dl = document.getElementById(`sahira-attr-${d.key}`);
+      if (!dl) return;
+      const vals = Array.from(new Set(items.map(it => String(it[d.key] || '').trim()).filter(Boolean))).sort();
+      dl.innerHTML = vals.map(v => `<option value="${v.replace(/"/g, '&quot;')}"></option>`).join('');
+    });
+  };
   let homeFilter = 'all';
+  let homeQuery = '';
+  let homeSort = 'default';
+  const homeAttr = { condition: '', color: '', brand: '', material: '', style: '' };
+  const homeNorm = v => String(v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const homeMatchesQuery = (it) => {
+    if (!homeQuery) return true;
+    const hay = homeNorm([it.code, String(it.code || '').replace('-', ''), it.name, it.type, it.category, it.brand, it.color, it.material, it.style, it.isNew ? 'new baru' : 'used terpakai preloved', it.id].join(' '));
+    return homeNorm(homeQuery).split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+  };
+  const homeMatchesAttrs = (it, skipKey = null) => ATTR_DEFS.every(d => d.key === skipKey || !homeAttr[d.key] || attrVal(it, d.key) === homeAttr[d.key]);
+  const homeActiveCount = () => (homeQuery ? 1 : 0) + ATTR_DEFS.filter(d => homeAttr[d.key]).length + (homeSort !== 'default' ? 1 : 0);
+  const renderHomeSearchControls = (catItems) => {
+    const wrap = document.getElementById('home-search-selects');
+    if (!wrap) return;
+    const e2 = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const base = catItems.filter(homeMatchesQuery);
+    const selects = ATTR_DEFS.map(d => {
+      const pool = base.filter(it => homeMatchesAttrs(it, d.key));
+      const counts = new Map();
+      pool.forEach(it => { const v = attrVal(it, d.key); if (v) counts.set(v, (counts.get(v) || 0) + 1); });
+      if (homeAttr[d.key] && !counts.has(homeAttr[d.key])) counts.set(homeAttr[d.key], 0);
+      if (d.key === 'condition') ['New', 'Used'].forEach(v => { if (!counts.has(v)) counts.set(v, 0); });
+      if (!counts.size) return '';
+      const opts = Array.from(counts.entries()).sort((a, b) => d.key === 'condition' ? (a[0] === 'New' ? -1 : 1) : a[0].localeCompare(b[0]));
+      const on = !!homeAttr[d.key];
+      return `<label class="home-search-select${on ? ' is-on' : ''}"><span class="sr-only">${d.label}</span><select data-home-attr="${d.key}" aria-label="${d.label}">
+        <option value="">${d.label}: Semua</option>
+        ${opts.map(([v, n]) => `<option value="${e2(v)}"${homeAttr[d.key] === v ? ' selected' : ''}>${e2(v)} (${n})</option>`).join('')}
+      </select></label>`;
+    }).join('');
+    const sortOpts = [['default', 'Susunan: Asal'], ['price-asc', 'Harga: Rendah → Tinggi'], ['price-desc', 'Harga: Tinggi → Rendah'], ['name', 'Nama: A → Z']];
+    wrap.innerHTML = selects + `<label class="home-search-select${homeSort !== 'default' ? ' is-on' : ''}"><span class="sr-only">Susun</span><select data-home-sort aria-label="Susun ikut">
+      ${sortOpts.map(([v, l]) => `<option value="${v}"${homeSort === v ? ' selected' : ''}>${l}</option>`).join('')}
+    </select></label>`;
+    const clearBtn = document.getElementById('home-search-clear');
+    if (clearBtn) clearBtn.hidden = !homeQuery;
+  };
+  const HOME_PIECES_STEP = 12;
+  let homePiecesLimit = HOME_PIECES_STEP;
   let heroLookIdx = 0;
   let currentView = 'home';
   let currentCfg = activeConfig;
   let lbState = null;
 
+  const comingSoonHtml = (title, sub) => `<div class="sahira-soon-empty"><span class="soon-badge">Coming Soon</span><strong>${title}</strong><p>${sub}</p></div>`;
   function renderHome(cfg) {
     currentCfg = cfg || activeConfig;
     const heroStage = document.getElementById('home-hero-stage');
@@ -6810,6 +7328,10 @@ function setupAdminPortal() {
     const looks = currentCfg.looks || [];
     const items = currentCfg.items || [];
 
+    heroStage.classList.toggle('is-empty', !looks.length);
+    if (!looks.length) {
+      heroStage.innerHTML = comingSoonHtml('Koleksi Baharu', 'Outfit &amp; handbag pilihan akan dipaparkan di sini tidak lama lagi.');
+    }
     if (looks.length) {
       heroLookIdx = ((heroLookIdx % looks.length) + looks.length) % looks.length;
       const activeLook = looks[heroLookIdx];
@@ -6861,7 +7383,7 @@ function setupAdminPortal() {
       card.className = 'home-look-card';
       card.innerHTML = `
         <div class="home-look-media" data-orbit-inspect-look="${idx}" role="button" tabindex="0" aria-label="Inspect Look ${idx + 1}: ${esc(look.name)}">
-          <span class="home-look-badge">LOOK ${String(idx + 1).padStart(2, '0')}</span>
+          <span class="home-look-badge">LOOK ${String(idx + 1).padStart(2, '0')}${look.code ? ` · ${esc(look.code)}` : ''}</span>
           <span class="home-look-count">${paired.length} PIECES</span>
           <img src="${esc(look.src)}" srcset="${esc(look.srcset || look.src)}" sizes="(min-width: 1100px) 360px, 280px" alt="${esc(look.name)}" loading="lazy" decoding="async">
         </div>
@@ -6880,21 +7402,34 @@ function setupAdminPortal() {
             `).join('')}
           </div>
           <div class="home-look-btns">
-            <button type="button" class="home-card-btn-primary" data-orbit-inspect-look="${idx}">Inspect Look</button>
+            <button type="button" class="home-card-btn-primary" data-orbit-inspect-look="${idx}">Lock Item</button>
             <button type="button" class="home-card-btn-secondary" data-orbit-jump-look="${idx}">3D Runway ↗</button>
           </div>
         </div>
       `;
       looksGrid.appendChild(card);
     });
+    if (!looks.length) looksGrid.innerHTML = comingSoonHtml('Outfit Akan Datang', 'Gaya penuh dari kepala hingga kaki sedang disediakan.');
 
-    const filteredItems = items.filter(it => {
+    const catItems = items.filter(it => {
       if (homeFilter === 'all') return true;
       return getProdMeta(it).category === normalizeCategory(homeFilter);
     });
+    renderHomeSearchControls(catItems);
+    const filteredItems = catItems.filter(it => homeMatchesQuery(it) && homeMatchesAttrs(it));
+    if (homeSort === 'price-asc') filteredItems.sort((a, b) => getSalePrice(a) - getSalePrice(b));
+    else if (homeSort === 'price-desc') filteredItems.sort((a, b) => getSalePrice(b) - getSalePrice(a));
+    else if (homeSort === 'name') filteredItems.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    const metaEl = document.getElementById('home-search-meta');
+    if (metaEl) {
+      const active = homeActiveCount();
+      const filtering = homeQuery || ATTR_DEFS.some(d => homeAttr[d.key]);
+      metaEl.hidden = !active;
+      metaEl.innerHTML = active ? `<span>${filtering ? `<strong>${filteredItems.length}</strong> item dijumpai` : `${filteredItems.length} item`}${homeQuery ? ` untuk “${esc(homeQuery)}”` : ''}</span><button type="button" class="home-search-reset" data-home-search-reset>Reset carian</button>` : '';
+    }
 
     piecesGrid.replaceChildren();
-    filteredItems.forEach((prod) => {
+    filteredItems.slice(0, homePiecesLimit).forEach((prod) => {
       const globalIdx = items.findIndex(x => x.id === prod.id);
       const meta = getProdMeta(prod);
       const soldOut = meta.stock <= 0;
@@ -6903,16 +7438,16 @@ function setupAdminPortal() {
       card.className = 'orbit-piece-card home-piece-card';
       card.innerHTML = `
         <div class="orbit-piece-media" data-orbit-open-piece="${esc(prod.id)}" role="button" tabindex="0" aria-label="Zoom ${esc(prod.name)}">
-          ${meta.isNew ? '<span class="orbit-piece-tag">New</span>' : ''}
+          ${meta.isNew ? '<span class="orbit-piece-tag">New</span>' : '<span class="orbit-piece-tag is-used">Used</span>'}
           <span class="orbit-piece-idx">${String(globalIdx + 1).padStart(2, '0')}</span>
           <img src="${esc(prod.image)}" alt="${esc(prod.name)}" loading="lazy" decoding="async">
         </div>
-        <div class="orbit-piece-vendor">${esc(prod.type)}</div>
+        <div class="orbit-piece-vendor">${prod.code ? `<span class="sahira-code">${esc(prod.code)}</span> · ` : ''}${esc(prod.type)}</div>
         <div class="orbit-piece-title-row">
           <h3 class="orbit-piece-name" data-orbit-open-piece="${esc(prod.id)}">${esc(prod.name)}</h3>
           <span class="orbit-piece-price">${formatItemPriceHtml(prod)}</span>
         </div>
-        ${stockNoteHtml(meta.stock)}
+        ${stockNoteHtml(meta.stock, meta.lockedOut)}
         <div class="orbit-piece-sizes" role="radiogroup" aria-label="Size for ${esc(prod.name)}">
           ${meta.variants.map((v, vIdx) => `
             <button type="button" class="orbit-size-pill${vIdx === 0 ? ' is-selected' : ''}" data-orbit-size-pill data-variant-id="${v.id}" aria-pressed="${vIdx === 0 ? 'true' : 'false'}">${esc(v.o)}</button>
@@ -6920,18 +7455,43 @@ function setupAdminPortal() {
         </div>
         <div class="orbit-piece-actions">
           <button type="button" class="orbit-add-btn" data-orbit-add-piece data-variant-id="${firstVariant ? firstVariant.id : ''}" ${soldOut ? 'disabled' : ''}>
-            ${soldOut ? 'Sold out' : 'Add to bag'}
+            ${soldOut ? (meta.lockedOut ? 'Di-lock' : 'Sold out') : 'Add to bag'}
           </button>
           <button type="button" class="orbit-share-btn" data-share-item="${esc(prod.id)}" title="Kongsi / Salin link item untuk mudah di-lock" aria-label="Salin link ${esc(prod.name)}">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
           </button>
         </div>
         <button type="button" class="orbit-lock-btn" data-orbit-lock-piece data-variant-id="${firstVariant ? firstVariant.id : ''}" ${soldOut ? 'disabled' : ''}>
-          ${soldOut ? 'Habis stok' : '🔒 Lock Item Terus'}
+          ${soldOut ? (meta.lockedOut ? 'Sedang di-lock' : 'Habis stok') : '<svg class="orbit-lock-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="1.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Lock Item Terus</span>'}
         </button>
       `;
       piecesGrid.appendChild(card);
     });
+
+    const homeSearchBar = document.getElementById('home-search-bar');
+    if (homeSearchBar) homeSearchBar.hidden = !items.length;
+    if (!items.length) {
+      piecesGrid.innerHTML = comingSoonHtml('Item Baharu Akan Dimuat Naik', 'Koleksi handbag &amp; aksesori kami akan berada di sini tidak lama lagi.');
+    } else if (!filteredItems.length) {
+      piecesGrid.innerHTML = `<div class="home-search-empty"><p><strong>Tiada item yang sepadan.</strong></p><p>Cuba perkataan lain atau buang beberapa penapis.</p><button type="button" class="home-btn-secondary" data-home-search-reset>Reset carian</button></div>`;
+    }
+    const allTabEl = document.querySelector('[data-home-filter="all"]');
+    if (allTabEl) allTabEl.textContent = `All (${items.length})`;
+    let moreWrap = document.getElementById('home-pieces-more');
+    if (!moreWrap) {
+      moreWrap = document.createElement('div');
+      moreWrap.id = 'home-pieces-more';
+      moreWrap.className = 'home-pieces-more';
+      piecesGrid.after(moreWrap);
+    }
+    const shownCount = Math.min(homePiecesLimit, filteredItems.length);
+    const remaining = filteredItems.length - shownCount;
+    moreWrap.innerHTML = filteredItems.length > HOME_PIECES_STEP ? `
+      <p class="home-pieces-more-meta">Menunjukkan ${shownCount} daripada ${filteredItems.length} item</p>
+      <div class="home-pieces-more-bar" aria-hidden="true"><span style="width:${Math.round((shownCount / filteredItems.length) * 100)}%"></span></div>
+      ${remaining > 0 ? `<button type="button" class="home-btn-secondary" data-home-more>Tunjuk ${Math.min(HOME_PIECES_STEP, remaining)} lagi</button>` : ''}
+      <button type="button" class="home-pieces-more-link" data-home-nav="orbit">Lihat semua di Gallery →</button>
+    ` : '';
 
     if (railPreviews) {
       const reelsSource = Array.isArray(currentCfg.reels) && currentCfg.reels.length ? currentCfg.reels : DEFAULT_REELS;
@@ -6976,7 +7536,31 @@ function setupAdminPortal() {
     }, autoHideDelay);
   }
 
+  // Hand Rail Pro belum dilancarkan — tukar ke false bila sedia
+  const RAIL_COMING_SOON = false && !/[?&]rail-preview\b/.test(window.location.search);
+  function showRailComingSoon() {
+    let el = document.getElementById('rail-soon-notice');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'rail-soon-notice';
+      el.className = 'rail-soon-notice';
+      el.setAttribute('role', 'status');
+      el.innerHTML = `<div class="rail-soon-card"><span class="soon-badge">Coming Soon</span><strong>Watch Now</strong><p>Video styling 9:16 akan dilancarkan tidak lama lagi. Sementara itu, terokai Gallery &amp; 3D Runway kami.</p><button type="button" class="home-btn-secondary" data-rail-soon-close>OK</button></div>`;
+      el.addEventListener('click', e => { if (e.target === el || e.target.closest('[data-rail-soon-close]')) el.classList.remove('is-open'); });
+      document.body.appendChild(el);
+    }
+    requestAnimationFrame(() => el.classList.add('is-open'));
+  }
+  (window as any).SahiraRailComingSoon = RAIL_COMING_SOON;
   function setView(view, options = {}) {
+    if (RAIL_COMING_SOON && view === 'rail' && !(window as any).SahiraAdminPreview) {
+      showRailComingSoon();
+      if (window.location.hash === '#hand-rail-pro') {
+        try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) {}
+      }
+      if (!options.skipHash && currentView !== 'rail') return;
+      view = 'home';
+    }
     const homeEl = document.getElementById('sahira-home');
     const runwayEl = document.querySelector('runway-section');
     const galleryEl = document.getElementById('nike-orbit-gallery');
@@ -6991,6 +7575,23 @@ function setupAdminPortal() {
 
     if (homeEl) homeEl.hidden = !isHome;
     runwayEl.hidden = !isRunway;
+    if (currentView === 'rail') requestAnimationFrame(() => (window as any).SahiraRailApplyMode?.());
+    else document.querySelectorAll('#rail-grid video').forEach(v => { try { v.pause(); } catch (_) {} });
+    {
+      const noLooks = !((currentCfg && currentCfg.looks) || activeConfig?.looks || []).length;
+      let note = document.getElementById('runway-empty-note');
+      if (isRunway && noLooks) {
+        if (!note) {
+          note = document.createElement('div');
+          note.id = 'runway-empty-note';
+          note.className = 'runway-empty-note';
+          note.innerHTML = `${comingSoonHtml('3D Runway', 'Outfit untuk runway sedang disediakan. Sementara itu, lihat koleksi di Home.')}<button type="button" class="home-btn-secondary" data-runway-empty-home>Kembali ke Home</button>`;
+          note.addEventListener('click', e => { if (e.target.closest('[data-runway-empty-home]')) setView('home'); });
+          document.body.appendChild(note);
+        }
+        note.hidden = false;
+      } else if (note) note.hidden = true;
+    }
     galleryEl.hidden = !isOrbit;
     if (railEl) railEl.hidden = !isRail;
 
@@ -7114,18 +7715,29 @@ function setupAdminPortal() {
     CATEGORY_DEFS.forEach(c => {
       const cnt = items.filter(it => getProdMeta(it).category === c.key).length;
       setTxt(`[data-count-${c.key}]`, String(cnt).padStart(2, '0'));
+      // sembunyi tab kategori yang tiada item
+      const tab = document.querySelector(`[data-orbit-filter="${c.key}"]`);
+      if (tab) tab.hidden = cnt === 0 && currentFilter !== c.key;
     });
 
-    const showLooks = currentFilter === 'all' || currentFilter === 'looks';
-    const showPieces = currentFilter !== 'looks';
+    const attrOn = attrActiveCount() > 0;
+    // Bila penapis atribut aktif, tunjuk item sahaja (look tiada atribut)
+    const showLooks = !attrOn && (currentFilter === 'all' || currentFilter === 'looks');
+    const showPieces = currentFilter !== 'looks' || attrOn;
 
-    looksSection.hidden = !showLooks;
+    looksSection.hidden = !showLooks || (!looks.length && currentFilter !== 'looks' && items.length > 0);
     piecesSection.hidden = !showPieces;
 
-    const filteredItems = items.filter(it => {
+    const catItems = items.filter(it => {
       if (currentFilter === 'all' || currentFilter === 'looks') return true;
       return getProdMeta(it).category === normalizeCategory(currentFilter);
     });
+    const filteredItems = catItems.filter(it => itemMatchesAttrs(it));
+    renderAttrRefine(catItems);
+    fillAttrDatalists(items);
+    const refineWrap = document.getElementById('orbit-refine');
+    if (refineWrap) refineWrap.hidden = !items.length;
+
 
     const totalVisible = (showLooks ? looks.length : 0) + (showPieces ? filteredItems.length : 0);
     setTxt('[data-orbit-count]', `${String(totalVisible).padStart(2, '0')} ITEMS · 01—${String(looks.length).padStart(2, '0')}`);
@@ -7133,6 +7745,7 @@ function setupAdminPortal() {
     setTxt('[data-orbit-pieces-meta]', `${String(filteredItems.length).padStart(2, '0')} PIECES · SELECT SIZE TO ADD`);
 
     looksGrid.replaceChildren();
+    if (showLooks && !looks.length) looksGrid.innerHTML = comingSoonHtml('Outfit Akan Datang', 'Gaya penuh dari kepala hingga kaki sedang disediakan.');
     if (showLooks) {
       looks.forEach((look, idx) => {
         const pairedProducts = (look.products || []).map(pid => items.find(p => p.id === pid)).filter(Boolean);
@@ -7143,7 +7756,7 @@ function setupAdminPortal() {
         card.className = 'orbit-look-card';
         card.innerHTML = `
           <div class="orbit-look-top">
-            <span>LOOK ${String(idx + 1).padStart(2, '0')}</span>
+            <span>LOOK ${String(idx + 1).padStart(2, '0')}${look.code ? ` · <span class="sahira-code">${esc(look.code)}</span>` : ''}</span>
             <span>${pairedProducts.length} PIECES</span>
           </div>
           <div class="orbit-look-stage" data-orbit-inspect-look="${idx}" role="button" tabindex="0" aria-label="Inspect Look ${idx + 1}: ${esc(look.name)}">
@@ -7174,7 +7787,7 @@ function setupAdminPortal() {
             </div>
             <div class="orbit-look-actions">
               <button type="button" class="orbit-btn-primary" data-orbit-inspect-look="${idx}">
-                <span>Inspect Look</span>
+                <span>Lock Item</span>
               </button>
               <button type="button" class="orbit-btn-secondary" data-orbit-jump-look="${idx}" title="Buka dalam 3D Runway">
                 <span>3D Runway ↗</span>
@@ -7201,17 +7814,17 @@ function setupAdminPortal() {
         card.dataset.pieceId = prod.id;
         card.innerHTML = `
           <div class="orbit-piece-media" data-orbit-open-piece="${esc(prod.id)}" role="button" tabindex="0" aria-label="Zoom ${esc(prod.name)}">
-            ${meta.isNew ? '<span class="orbit-piece-tag">New</span>' : ''}
+            ${meta.isNew ? '<span class="orbit-piece-tag">New</span>' : '<span class="orbit-piece-tag is-used">Used</span>'}
             <span class="orbit-piece-idx">${String(globalIdx + 1).padStart(2, '0')}</span>
             <img src="${esc(prod.image)}" alt="${esc(prod.name)}" loading="lazy" decoding="async">
           </div>
-          <div class="orbit-piece-vendor">${esc(prod.type)}</div>
+          <div class="orbit-piece-vendor">${prod.code ? `<span class="sahira-code">${esc(prod.code)}</span> · ` : ''}${esc(prod.type)}</div>
           <div class="orbit-piece-title-row">
             <h3 class="orbit-piece-name" data-orbit-open-piece="${esc(prod.id)}">${esc(prod.name)}</h3>
             <span class="orbit-piece-price">${formatItemPriceHtml(prod)}</span>
           </div>
           <p class="orbit-piece-looks-note">Styled in ${usedInCount} ${usedInCount === 1 ? 'look' : 'looks'}</p>
-          ${stockNoteHtml(meta.stock)}
+          ${stockNoteHtml(meta.stock, meta.lockedOut)}
           <div class="orbit-piece-sizes" role="radiogroup" aria-label="Size for ${esc(prod.name)}">
             ${meta.variants.map((v, vIdx) => `
               <button type="button" class="orbit-size-pill${vIdx === 0 ? ' is-selected' : ''}" data-orbit-size-pill data-variant-id="${v.id}" aria-pressed="${vIdx === 0 ? 'true' : 'false'}">${esc(v.o)}</button>
@@ -7219,18 +7832,26 @@ function setupAdminPortal() {
           </div>
           <div class="orbit-piece-actions">
             <button type="button" class="orbit-add-btn" data-orbit-add-piece data-variant-id="${firstVariant ? firstVariant.id : ''}" ${soldOut ? 'disabled' : ''}>
-              ${soldOut ? 'Sold out' : 'Add to bag'}
+              ${soldOut ? (meta.lockedOut ? 'Di-lock' : 'Sold out') : 'Add to bag'}
             </button>
             <button type="button" class="orbit-share-btn" data-share-item="${esc(prod.id)}" title="Kongsi / Salin link item untuk mudah di-lock" aria-label="Salin link ${esc(prod.name)}">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
             </button>
           </div>
           <button type="button" class="orbit-lock-btn" data-orbit-lock-piece data-variant-id="${firstVariant ? firstVariant.id : ''}" ${soldOut ? 'disabled' : ''}>
-            ${soldOut ? 'Habis stok' : '🔒 Lock Item Terus'}
+            ${soldOut ? (meta.lockedOut ? 'Sedang di-lock' : 'Habis stok') : '<svg class="orbit-lock-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="1.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Lock Item Terus</span>'}
           </button>
         `;
         piecesGrid.appendChild(card);
       });
+      if (!items.length) {
+        piecesGrid.innerHTML = comingSoonHtml('Item Baharu Akan Dimuat Naik', 'Koleksi handbag &amp; aksesori kami akan berada di sini tidak lama lagi.');
+      } else if (!filteredItems.length) {
+        const empty = document.createElement('div');
+        empty.className = 'orbit-refine-empty';
+        empty.innerHTML = 'Tiada item sepadan dengan penapis ini. <button type="button" class="orbit-refine-link" data-attr-reset>Reset penapis</button>';
+        piecesGrid.appendChild(empty);
+      }
     }
 
     const openLbDlg = document.getElementById('orbit-lightbox');
@@ -7290,7 +7911,7 @@ function setupAdminPortal() {
         <div class="orbit-lb-panel">
           <div class="orbit-lb-panel-head">
             <div style="min-width:0;flex:1 1 auto;">
-              <div class="orbit-eyebrow" style="margin-bottom:6px;">LOOK ${String(idx + 1).padStart(2, '0')}</div>
+              <div class="orbit-eyebrow" style="margin-bottom:6px;">LOOK ${String(idx + 1).padStart(2, '0')}${look.code ? ` · ${esc(look.code)}` : ''}</div>
               <h2 style="margin:0 0 4px;font-size:20px;font-weight:400;">${esc(look.name)}</h2>
               <p style="margin:0;font-size:12px;color:#66625c;">${esc(look.desc || '')}</p>
             </div>
@@ -7308,12 +7929,12 @@ function setupAdminPortal() {
                     <img src="${esc(prod.image)}" alt="${esc(prod.name)}">
                   </div>
                   <div style="min-width:0;max-width:100%;">
-                    <div class="orbit-piece-vendor">${esc(prod.type)}</div>
+                    <div class="orbit-piece-vendor">${prod.code ? `<span class="sahira-code">${esc(prod.code)}</span> · ` : ''}${esc(prod.type)}</div>
                     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 8px;margin-bottom:4px;">
                       <strong style="font-size:13px;font-weight:500;cursor:pointer;min-width:0;" data-orbit-open-piece="${esc(prod.id)}">${esc(prod.name)}</strong>
                       <span style="font-size:12px;white-space:nowrap;">${formatItemPriceHtml(prod)}</span>
                     </div>
-                    ${stockNoteHtml(meta.stock)}
+                    ${stockNoteHtml(meta.stock, meta.lockedOut)}
                     <div class="orbit-piece-sizes" style="margin-bottom:8px;">
                       ${meta.variants.map((v, vIdx) => `
                         <button type="button" class="orbit-size-pill${vIdx === 0 ? ' is-selected' : ''}" data-lb-size-pill data-variant-id="${v.id}">${esc(v.o)}</button>
@@ -7321,7 +7942,7 @@ function setupAdminPortal() {
                     </div>
                     <div class="orbit-lb-row-btns">
                       <button type="button" class="orbit-btn-secondary" style="min-height:34px;flex:1 1 auto;font-size:11px;padding:0 10px;" data-lb-add-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : '+ Add piece'}</button>
-                      <button type="button" class="orbit-btn-primary" style="min-height:34px;flex:0 0 auto;font-size:11px;padding:0 12px;" data-lb-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>🔒 Lock</button>
+                      <button type="button" class="orbit-btn-primary" style="min-height:34px;flex:0 0 auto;font-size:11px;padding:0 12px;" data-lb-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}><svg class="orbit-lock-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1px;margin-right:5px"><rect x="4" y="11" width="16" height="10" rx="1.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Lock</button>
                       <button type="button" class="orbit-share-btn orbit-share-btn-sm" data-share-item="${esc(prod.id)}" title="Salin link item" aria-label="Salin link ${esc(prod.name)}">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
                       </button>
@@ -7367,10 +7988,10 @@ function setupAdminPortal() {
         <div class="orbit-lb-panel">
           <div class="orbit-lb-panel-head">
             <div style="min-width:0;flex:1 1 auto;">
-              <div class="orbit-eyebrow" style="margin-bottom:6px;">${esc(meta.category.toUpperCase())} · ${esc(prod.type)}</div>
+              <div class="orbit-eyebrow" style="margin-bottom:6px;">${prod.code ? `${esc(prod.code)} · ` : ''}${esc(meta.category.toUpperCase())} · ${esc(prod.type)}</div>
               <h2 style="margin:0 0 4px;font-size:22px;font-weight:400;">${esc(prod.name)}</h2>
               <p style="margin:0 0 4px;font-size:15px;font-weight:500;">${formatItemPriceHtml(prod)}</p>
-              ${stockNoteHtml(meta.stock)}
+              ${stockNoteHtml(meta.stock, meta.lockedOut)}
             </div>
             <button type="button" class="orbit-lb-close" data-lb-close aria-label="Close">×</button>
           </div>
@@ -7381,7 +8002,7 @@ function setupAdminPortal() {
                 <button type="button" class="orbit-size-pill${vIdx === 0 ? ' is-selected' : ''}" data-lb-size-pill data-variant-id="${v.id}">${esc(v.o)}</button>
               `).join('')}
             </div>
-            <button type="button" class="orbit-btn-primary" style="width:100%;margin-bottom:8px;" data-lb-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Habis Stok' : '🔒 Lock Item Sekarang (24 Jam)'}</button>
+            <button type="button" class="orbit-btn-primary" style="width:100%;margin-bottom:8px;" data-lb-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Habis Stok' : '<svg class="orbit-lock-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1px;margin-right:5px"><rect x="4" y="11" width="16" height="10" rx="1.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Lock Item Sekarang (24 Jam)'}</button>
             <button type="button" class="orbit-btn-secondary" style="width:100%;margin-bottom:12px;" data-lb-add-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : '+ Add to bag'}</button>
             ${urlValid ? `<a href="${esc(prod.url)}" target="_blank" rel="noopener noreferrer" class="orbit-btn-secondary" style="width:100%;margin-bottom:12px;">View original piece ↗</a>` : ''}
 
@@ -7451,9 +8072,33 @@ function setupAdminPortal() {
           renderHome(currentCfg);
           return;
         }
+        if (e.target.closest('[data-home-search-reset]')) {
+          homeQuery = '';
+          homeSort = 'default';
+          Object.keys(homeAttr).forEach(k => { homeAttr[k] = ''; });
+          const inp = document.getElementById('home-search-input') as HTMLInputElement | null;
+          if (inp) inp.value = '';
+          homePiecesLimit = HOME_PIECES_STEP;
+          renderHome(currentCfg);
+          return;
+        }
+        if (e.target.closest('#home-search-clear')) {
+          homeQuery = '';
+          const inp = document.getElementById('home-search-input') as HTMLInputElement | null;
+          if (inp) { inp.value = ''; inp.focus(); }
+          homePiecesLimit = HOME_PIECES_STEP;
+          renderHome(currentCfg);
+          return;
+        }
+        if (e.target.closest('[data-home-more]')) {
+          homePiecesLimit += HOME_PIECES_STEP;
+          renderHome(currentCfg);
+          return;
+        }
         const filterBtn = e.target.closest('[data-home-filter]');
         if (filterBtn) {
           homeFilter = filterBtn.getAttribute('data-home-filter') || 'all';
+          homePiecesLimit = HOME_PIECES_STEP;
           homeEl.querySelectorAll('[data-home-filter]').forEach(b => {
             const on = b === filterBtn;
             b.classList.toggle('is-active', on);
@@ -7533,6 +8178,28 @@ function setupAdminPortal() {
         }
       });
 
+      let homeSearchTimer = null;
+      homeEl.addEventListener('input', e => {
+        const t = e.target;
+        if (!t || t.id !== 'home-search-input') return;
+        clearTimeout(homeSearchTimer);
+        homeSearchTimer = setTimeout(() => {
+          homeQuery = String(t.value || '').trim();
+          homePiecesLimit = HOME_PIECES_STEP;
+          renderHome(currentCfg);
+        }, 180);
+      });
+      homeEl.addEventListener('change', e => {
+        const t = e.target;
+        if (!t || !t.matches) return;
+        if (t.matches('[data-home-attr]')) {
+          homeAttr[t.getAttribute('data-home-attr')] = t.value;
+        } else if (t.matches('[data-home-sort]')) {
+          homeSort = t.value || 'default';
+        } else return;
+        homePiecesLimit = HOME_PIECES_STEP;
+        renderHome(currentCfg);
+      });
       homeEl.addEventListener('keydown', e => {
         if (e.key !== 'Enter' && e.key !== ' ') return;
         const target = e.target.closest('[data-orbit-inspect-look], [data-orbit-open-piece]');
@@ -7545,7 +8212,46 @@ function setupAdminPortal() {
 
     const galleryEl = document.getElementById('nike-orbit-gallery');
     if (galleryEl) {
+      // Tutup panel penapis bila klik di luar / tekan Esc
+      document.addEventListener('click', ev => {
+        if (!openAttrPanel) return;
+        if (ev.target.closest && ev.target.closest('.orbit-refine-item')) return;
+        openAttrPanel = null;
+        renderGallery(currentCfg);
+      });
+      document.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape' && openAttrPanel) { openAttrPanel = null; renderGallery(currentCfg); }
+      });
       galleryEl.addEventListener('click', async e => {
+        const attrToggle = e.target.closest('[data-attr-toggle]');
+        if (attrToggle) {
+          const k = attrToggle.getAttribute('data-attr-toggle');
+          openAttrPanel = openAttrPanel === k ? null : k;
+          renderGallery(currentCfg);
+          return;
+        }
+        const attrOpt = e.target.closest('[data-attr-opt]');
+        if (attrOpt) {
+          const k = attrOpt.getAttribute('data-attr-opt');
+          const v = attrOpt.getAttribute('data-attr-val') || '';
+          if (attrFilters[k]) {
+            if (attrFilters[k].has(v)) attrFilters[k].delete(v); else attrFilters[k].add(v);
+          }
+          renderGallery(currentCfg);
+          return;
+        }
+        const attrClear = e.target.closest('[data-attr-clear]');
+        if (attrClear) {
+          attrFilters[attrClear.getAttribute('data-attr-clear')]?.clear();
+          renderGallery(currentCfg);
+          return;
+        }
+        if (e.target.closest('[data-attr-reset]')) {
+          ATTR_DEFS.forEach(d => attrFilters[d.key].clear());
+          openAttrPanel = null;
+          renderGallery(currentCfg);
+          return;
+        }
         const filterBtn = e.target.closest('[data-orbit-filter]');
         if (filterBtn) {
           currentFilter = filterBtn.getAttribute('data-orbit-filter') || 'all';
@@ -7867,6 +8573,29 @@ function setupAdminPortal() {
       e.stopPropagation();
       showPageMobileChrome(4500);
     });
+    // Butang beg terapung (mobile): buka beg + animasi bila bilangan bertambah
+    const bagFab = document.getElementById('bag-fab');
+    if (bagFab) {
+      bagFab.addEventListener('click', e => {
+        e.stopPropagation();
+        document.getElementById('open-bag')?.click();
+      });
+      const fabCount = bagFab.querySelector('[data-cart-count]');
+      let lastFabCount = Number(fabCount?.textContent || 0);
+      const syncFab = () => {
+        const n = Number(fabCount?.textContent || 0);
+        bagFab.classList.toggle('is-empty', !n);
+        bagFab.setAttribute('aria-label', n ? `Buka Styling Bag (${n} item)` : 'Buka Styling Bag');
+        if (n > lastFabCount) {
+          bagFab.classList.remove('is-bump');
+          void bagFab.offsetWidth;
+          bagFab.classList.add('is-bump');
+        }
+        lastFabCount = n;
+      };
+      if (fabCount) new MutationObserver(syncFab).observe(fabCount, { childList: true, characterData: true, subtree: true });
+      syncFab();
+    }
     document.querySelector('[data-page-open-bag]')?.addEventListener('click', e => {
       e.stopPropagation();
       document.getElementById('open-bag')?.click();
@@ -8272,7 +9001,7 @@ function setupAdminPortal() {
     const counterEl = document.querySelector('[data-rail-counter]');
     if (counterEl) {
       const idx = Math.max(0, reels.findIndex(r => r.id === reel.id));
-      counterEl.textContent = `${String(idx + 1).padStart(2, '0')} / ${String(reels.length).padStart(2, '0')} · HAND RAIL PRO`;
+      counterEl.textContent = `${String(idx + 1).padStart(2, '0')} / ${String(reels.length).padStart(2, '0')} · WATCH NOW`;
     }
 
     const prevBtn = document.getElementById('rail-prev-btn');
@@ -8364,7 +9093,7 @@ function setupAdminPortal() {
             <img src="${esc(prod.image)}" alt="${esc(prod.name)}">
           </div>
           <div>
-            <div class="orbit-piece-vendor">${esc(prod.type)}</div>
+            <div class="orbit-piece-vendor">${prod.code ? `<span class="sahira-code">${esc(prod.code)}</span> · ` : ''}${esc(prod.type)}</div>
             <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
               <strong style="font-size:13px;font-weight:500;">${esc(prod.name)}</strong>
               <span style="font-size:12px;">${formatItemPriceHtml(prod)}</span>
@@ -8377,7 +9106,7 @@ function setupAdminPortal() {
             </div>
             <div class="orbit-lb-row-btns">
               <button type="button" class="orbit-btn-secondary" style="min-height:34px;flex:1 1 auto;font-size:11px;padding:0 10px;" data-rail-add-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : '+ Add to bag'}</button>
-              <button type="button" class="orbit-btn-primary" style="min-height:34px;flex:0 0 auto;font-size:11px;padding:0 12px;" data-rail-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}>🔒 Lock</button>
+              <button type="button" class="orbit-btn-primary" style="min-height:34px;flex:0 0 auto;font-size:11px;padding:0 12px;" data-rail-lock-one data-variant-id="${firstVar ? firstVar.id : ''}" ${soldOut ? 'disabled' : ''}><svg class="orbit-lock-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1px;margin-right:5px"><rect x="4" y="11" width="16" height="10" rx="1.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Lock</button>
               <button type="button" class="orbit-share-btn orbit-share-btn-sm" data-share-item="${esc(prod.id)}" title="Salin link item" aria-label="Salin link ${esc(prod.name)}">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
               </button>
@@ -8397,6 +9126,12 @@ function setupAdminPortal() {
     `;
   }
 
+  function railVolumeSvg(muted) {
+    return muted
+      ? '<svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg>'
+      : '<svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.8 5.2a9.5 9.5 0 0 1 0 13.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg>';
+  }
+
   function destroyFeedLoops() {
     playerLoops.forEach(ctrl => ctrl.destroy());
     playerLoops.clear();
@@ -8407,7 +9142,135 @@ function setupAdminPortal() {
     stopAmbientBeat();
   }
 
+  // ===== Desktop: paparan Gallery (grid video) =====
+  let railMode = 'grid';
+  let gridObserver = null;
+  const railDesktopMQ = window.matchMedia('(min-width: 1024px)');
+  const isGridMode = () => railDesktopMQ.matches && railMode === 'grid';
+
+  function applyRailMode() {
+    const app = document.getElementById('hand-rail-pro');
+    if (!app) return;
+    const grid = isGridMode();
+    app.classList.toggle('is-grid-mode', grid);
+    const wrap = document.getElementById('rail-grid-wrap');
+    if (wrap) wrap.hidden = !grid;
+    app.querySelectorAll('[data-rail-mode]').forEach(b => {
+      const on = b.getAttribute('data-rail-mode') === (grid ? 'grid' : 'feed');
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    if (grid) {
+      document.querySelectorAll('#rail-feed video').forEach(v => { try { v.pause(); } catch (_) {} });
+      stopAmbientBeat();
+      gridPlayVisible();
+    } else {
+      document.querySelectorAll('#rail-grid video').forEach(v => { try { v.pause(); } catch (_) {} });
+    }
+  }
+
+  function gridPlayVisible() {
+    document.querySelectorAll('#rail-grid .rail-grid-card.is-visible video').forEach(v => {
+      if (!isGridMode() || !document.body.classList.contains('is-rail-view')) return;
+      v.muted = true;
+      const p = v.play(); if (p && p.catch) p.catch(() => {});
+    });
+  }
+
+  function buildGrid() {
+    const gridEl = document.getElementById('rail-grid');
+    if (!gridEl) return;
+    if (gridObserver) { gridObserver.disconnect(); gridObserver = null; }
+    const reels = getFilteredReels();
+    const countEl = document.getElementById('rail-grid-count');
+    if (countEl) countEl.textContent = `${reels.length} video`;
+    if (!reels.length) {
+      const allView = currentFeedFilter === 'all';
+      gridEl.innerHTML = `<div class="rail-grid-empty"><span class="soon-badge">Watch Now</span><strong>${allView ? 'Video styling akan datang.' : 'Tiada video dalam kategori ini lagi.'}</strong><p>Video styling baharu akan dimuat naik tidak lama lagi.</p>${allView ? '' : '<button type="button" class="orbit-btn-secondary" data-rail-reset-filter>Papar Semua Video</button>'}</div>`;
+      return;
+    }
+    gridEl.innerHTML = reels.map((reel, idx) => {
+      const look = reel.look || {};
+      const items = reel.items || [];
+      const main = items[0];
+      const title = main ? main.name : (look.name || 'Hand Rail Look');
+      const sale = main ? getSalePrice(main) : 0;
+      const orig = main ? Number(main.price) || 0 : 0;
+      const disc = main ? clampDiscount(main.discount) : 0;
+      const bundle = items.reduce((sum, it) => sum + getSalePrice(it), 0);
+      const sizes = main && Array.isArray(main.sizes) ? main.sizes.filter(Boolean).slice(0, 5) : [];
+      const soldOut = main ? (window.SahiraStock?.available?.(main) ?? Number(main.stock || 0)) <= 0 : false;
+      const poster = look.src || main?.image || '';
+      const media = reel.videoUrl
+        ? `<video src="${esc(reel.videoUrl)}" ${poster ? `poster="${esc(poster)}"` : ''} muted loop playsinline preload="metadata"></video>`
+        : `<img src="${esc(poster)}" alt="${esc(title)}" loading="lazy">`;
+      const badge = soldOut ? '<span class="rail-grid-badge is-out">Habis Stok</span>'
+        : (disc > 0 ? `<span class="rail-grid-badge is-sale">-${disc}%</span>` : (main && main.isNew === false ? '<span class="rail-grid-badge">Used</span>' : ''));
+      const priceHtml = !main ? '' : (items.length > 1
+        ? `<span class="rail-grid-price">${money(sale)}${disc > 0 ? ` <s>${money(orig)}</s>` : ''}</span><span class="rail-grid-more">+${items.length - 1} item · Look ${money(bundle)}</span>`
+        : `<span class="rail-grid-price">${money(sale)}${disc > 0 ? ` <s>${money(orig)}</s>` : ''}</span>`);
+      return `
+        <article class="rail-grid-card${soldOut ? ' is-sold-out' : ''}" data-rail-grid-open="${esc(reel.id)}" data-rail-grid-idx="${idx}" tabindex="0" role="button" aria-label="Tonton video: ${esc(title)}">
+          <div class="rail-grid-media">
+            ${media}
+            <div class="rail-grid-top">
+              <span class="rail-grid-look">LOOK ${String((reel.lookIndex || 0) + 1).padStart(2, '0')}${look.code ? ` · ${esc(look.code)}` : ''}</span>
+              ${badge}
+            </div>
+            <span class="rail-grid-play" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
+            ${sizes.length ? `<div class="rail-grid-sizes">${sizes.map(sz => `<span>${esc(sz)}</span>`).join('')}</div>` : ''}
+          </div>
+          <div class="rail-grid-info">
+            <h3 class="rail-grid-name">${esc(title)}</h3>
+            ${main?.code ? `<span class="rail-grid-code sahira-code">${esc(main.code)}</span>` : ''}
+            <div class="rail-grid-pricing">${priceHtml}</div>
+            <div class="rail-grid-meta">
+              <span><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.8 4.5c2.1 0 3.6 1.2 5.2 3 1.6-1.8 3.1-3 5.2-3 3.8 0 5.9 3.9 4.4 7.3C19.5 16.4 12 21 12 21z"/></svg>${Number(reel.likesCount || 0).toLocaleString('en-MY')}</span>
+              <span>${esc(reel.handle || '@sahirapremiumoutlet')}</span>
+            </div>
+          </div>
+        </article>`;
+    }).join('');
+    if ('IntersectionObserver' in window) {
+      gridObserver = new IntersectionObserver(entries => {
+        entries.forEach(en => {
+          const card = en.target;
+          card.classList.toggle('is-visible', en.isIntersecting);
+          const v = card.querySelector('video');
+          if (!v) return;
+          if (en.isIntersecting && isGridMode() && document.body.classList.contains('is-rail-view')) {
+            v.muted = true; const p = v.play(); if (p && p.catch) p.catch(() => {});
+          } else { try { v.pause(); } catch (_) {} }
+        });
+      }, { threshold: 0.35 });
+      gridEl.querySelectorAll('.rail-grid-card').forEach(c => gridObserver.observe(c));
+    }
+  }
+
+  function openReelFromGrid(reelId) {
+    railMode = 'feed';
+    activeReelId = reelId;
+    applyRailMode();
+    const reels = getFilteredReels();
+    const idx = Math.max(0, reels.findIndex(r => r.id === reelId));
+    activeReelIndex = idx;
+    requestAnimationFrame(() => {
+      const feedEl = document.getElementById('rail-feed');
+      const card = feedEl?.querySelector(`[data-reel-id="${CSS.escape(reelId)}"]`);
+      if (card && feedEl) feedEl.scrollTop = card.offsetTop;
+    });
+  }
+
+  railDesktopMQ.addEventListener?.('change', applyRailMode);
+  (window as any).SahiraRailApplyMode = applyRailMode;
+  document.addEventListener('keydown', e => {
+    const card = e.target && e.target.closest ? e.target.closest('[data-rail-grid-open]') : null;
+    if (card && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openReelFromGrid(card.getAttribute('data-rail-grid-open')); }
+  });
+
   function buildFeed() {
+    buildGrid();
+    applyRailMode();
     const feedEl = document.getElementById('rail-feed');
     if (!feedEl) return;
     destroyFeedLoops();
@@ -8478,6 +9341,50 @@ function setupAdminPortal() {
               <div class="rail-scrubber-fill" data-rail-fill></div>
             </div>
           </div>
+
+          <!-- Desktop: pemain video kemas (latar hitam, kawalan & tindakan di bawah) -->
+          <button type="button" class="rail-dk-close" data-rail-close aria-label="Tutup Watch Now">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+          <div class="rail-dk-panel">
+            <div class="rail-dk-info">
+              <span class="rail-dk-handle">${esc(reel.handle)}${reel.verified ? ' <span class="rail-verified" title="Verified">✓</span>' : ''}</span>
+              ${reel.caption ? `<span class="rail-dk-caption">${esc(reel.caption)}</span>` : ''}
+            </div>
+            <div class="rail-dk-bar">
+              <button type="button" class="rail-dk-icon" data-rail-playtoggle aria-label="Main / Jeda">
+                <svg class="ico-pause" width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="4" width="4.5" height="16" rx="1.2"/><rect x="14.5" y="4" width="4.5" height="16" rx="1.2"/></svg>
+                <svg class="ico-play" width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/></svg>
+              </button>
+              <div class="rail-dk-progress" data-rail-scrubber role="slider" aria-label="Kedudukan video">
+                <div class="rail-dk-track"><div class="rail-dk-fill" data-rail-fill></div></div>
+              </div>
+              <span class="rail-dk-time" data-rail-time>00:00 / 00:00</span>
+              <button type="button" class="rail-dk-icon" data-rail-mute data-icon-mode="svg" aria-label="Bunyi">${railVolumeSvg(isMuted)}</button>
+            </div>
+            <div class="rail-dk-actions">
+              <button type="button" class="rail-dk-act${reel.isLiked ? ' is-liked' : ''}" data-rail-like="${esc(reel.id)}" aria-label="Like">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="${reel.isLiked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+                <span data-like-count="${esc(reel.id)}">${compactNum(reel.likesCount)}</span>
+              </button>
+              <button type="button" class="rail-dk-act" data-rail-open-comments aria-label="Komen">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.6 7.4L3 20.5l1.6-5A8.5 8.5 0 1 1 21 11.5z"/></svg>
+                <span data-comment-count="${esc(reel.id)}">${commentCount}</span>
+              </button>
+              <button type="button" class="rail-dk-act${reel.isSaved ? ' is-saved' : ''}" data-rail-save="${esc(reel.id)}" aria-label="Simpan">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="${reel.isSaved ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+                <span data-save-count="${esc(reel.id)}">${compactNum(reel.savesCount)}</span>
+              </button>
+              <button type="button" class="rail-dk-act" data-rail-share="${esc(reel.id)}" aria-label="Kongsi">
+                <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+                <span>${compactNum(reel.baseShares || 0)}</span>
+              </button>
+              ${(reel.items || []).length ? `<button type="button" class="rail-dk-shop" data-rail-open-shop>
+                <svg width="15" height="15" viewBox="0 0 24 26" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 8h16l1 16H3L4 8zM8 8V6a4 4 0 0 1 8 0v2"/></svg>
+                <span>Shop ${(reel.items || []).length} item</span>
+              </button>` : ''}
+            </div>
+          </div>
         </div>
 
         <div class="rail-action-rail">
@@ -8520,8 +9427,10 @@ function setupAdminPortal() {
 
       // Attach Player Loop Controller
       const playerEl = card.querySelector('.rail-player');
-      const fillEl = card.querySelector('[data-rail-fill]');
-      const timeEl = card.querySelector('[data-rail-time]');
+      const fillEls = Array.from(card.querySelectorAll('[data-rail-fill]'));
+      const timeEls = Array.from(card.querySelectorAll('[data-rail-time]'));
+      const fillEl = { style: { set width(v) { fillEls.forEach(el => { el.style.width = v; }); } } };
+      const timeEl = { set textContent(v) { timeEls.forEach(el => { el.textContent = v; }); } };
       const videoEl = card.querySelector('.rail-real-video');
       const canvasEl = card.querySelector('.rail-video-canvas');
       const ctx = canvasEl ? canvasEl.getContext('2d') : null;
@@ -8649,16 +9558,14 @@ function setupAdminPortal() {
     toggleReelLike(reelId, next);
     saveSocialState();
 
-    const btn = document.querySelector(`[data-rail-like="${reelId}"]`);
-    if (btn) {
+    document.querySelectorAll(`[data-rail-like="${reelId}"]`).forEach(btn => {
       btn.classList.toggle('is-liked', next);
       const svg = btn.querySelector('svg');
       if (svg) svg.setAttribute('fill', next ? 'currentColor' : 'none');
-    }
+    });
     const reels = getAllReels();
     const r = reels.find(x => x.id === reelId);
-    const countEl = document.querySelector(`[data-like-count="${reelId}"]`);
-    if (r && countEl) countEl.textContent = compactNum(r.likesCount);
+    if (r) document.querySelectorAll(`[data-like-count="${reelId}"]`).forEach(el => { el.textContent = compactNum(r.likesCount); });
   }
 
   function spawnHeartBurst(playerEl, clientX, clientY) {
@@ -8718,8 +9625,37 @@ function setupAdminPortal() {
     let tapTimer = null;
     let lastTap = 0;
 
+    // Desktop: seret bar kemajuan untuk cari kedudukan video
+    app.addEventListener('pointerdown', e => {
+      const bar = e.target.closest('.rail-dk-progress');
+      if (!bar) return;
+      const rid = bar.closest('[data-rail-player]')?.getAttribute('data-rail-player');
+      const ctrl = playerLoops.get(rid);
+      if (!ctrl) return;
+      const seekAt = ev => { const r = bar.getBoundingClientRect(); ctrl.seek((ev.clientX - r.left) / r.width); };
+      bar.classList.add('is-dragging');
+      try { bar.setPointerCapture(e.pointerId); } catch (_) {}
+      seekAt(e);
+      const move = ev => seekAt(ev);
+      const up = () => { bar.classList.remove('is-dragging'); bar.removeEventListener('pointermove', move); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up); };
+      bar.addEventListener('pointermove', move);
+      bar.addEventListener('pointerup', up);
+      bar.addEventListener('pointercancel', up);
+    });
+
     app.addEventListener('click', async e => {
       const resetFilter = e.target.closest('[data-rail-reset-filter]');
+      const modeBtn = e.target.closest('[data-rail-mode]');
+      if (modeBtn) {
+        railMode = modeBtn.getAttribute('data-rail-mode') === 'feed' ? 'feed' : 'grid';
+        applyRailMode();
+        return;
+      }
+      const gridCard = e.target.closest('[data-rail-grid-open]');
+      if (gridCard) {
+        openReelFromGrid(gridCard.getAttribute('data-rail-grid-open'));
+        return;
+      }
       if (resetFilter) {
         currentFeedFilter = 'all';
         app.querySelectorAll('[data-rail-feed]').forEach(b => b.classList.toggle('is-active', b.getAttribute('data-rail-feed') === 'all'));
@@ -8750,9 +9686,33 @@ function setupAdminPortal() {
       const muteBtn = e.target.closest('[data-rail-mute]');
       if (muteBtn) {
         isMuted = !isMuted;
-        app.querySelectorAll('[data-rail-mute]').forEach(b => { b.textContent = isMuted ? '🔇' : '🔊'; });
+        app.querySelectorAll('[data-rail-mute]').forEach(b => {
+          if (b.getAttribute('data-icon-mode') === 'svg') b.innerHTML = railVolumeSvg(isMuted);
+          else b.textContent = isMuted ? '🔇' : '🔊';
+        });
         window.SahiraCafeAudio?.duckForMedia?.(!isMuted);
         playerLoops.forEach(c => c.syncAudioAndRate());
+        return;
+      }
+
+      const playToggle = e.target.closest('[data-rail-playtoggle]');
+      if (playToggle) {
+        const rid = playToggle.closest('[data-rail-player]')?.getAttribute('data-rail-player');
+        const ctrl = playerLoops.get(rid);
+        if (ctrl) { if (ctrl.playing) ctrl.pause(); else ctrl.play(); }
+        return;
+      }
+
+      if (e.target.closest('[data-rail-close]')) {
+        playerLoops.forEach(c => c.pause());
+        // Desktop: tutup video → kembali ke Gallery grid
+        if (railDesktopMQ.matches && railMode === 'feed') {
+          document.querySelectorAll('#rail-feed video').forEach(v => { try { v.pause(); } catch (_) {} });
+          railMode = 'grid';
+          applyRailMode();
+          return;
+        }
+        window.OrbitGallery?.setView?.('home');
         return;
       }
 
@@ -8800,12 +9760,13 @@ function setupAdminPortal() {
         socialState.savedReels[rid] = next;
         toggleReelSave(rid, next);
         saveSocialState();
-        saveBtn.classList.toggle('is-saved', next);
-        const svg = saveBtn.querySelector('svg');
-        if (svg) svg.setAttribute('fill', next ? 'currentColor' : 'none');
+        document.querySelectorAll(`[data-rail-save="${rid}"]`).forEach(b => {
+          b.classList.toggle('is-saved', next);
+          const svg = b.querySelector('svg');
+          if (svg) svg.setAttribute('fill', next ? 'currentColor' : 'none');
+        });
         const r = getAllReels().find(x => x.id === rid);
-        const cntEl = document.querySelector(`[data-save-count="${rid}"]`);
-        if (r && cntEl) cntEl.textContent = compactNum(r.savesCount);
+        if (r) document.querySelectorAll(`[data-save-count="${rid}"]`).forEach(el => { el.textContent = compactNum(r.savesCount); });
         toast(next ? 'Video disimpan ke koleksi anda' : 'Dibuang daripada simpanan');
         return;
       }
@@ -8814,7 +9775,7 @@ function setupAdminPortal() {
       if (shareBtn) {
         const url = window.location.origin + window.location.pathname + '#hand-rail-pro';
         if (navigator.clipboard) navigator.clipboard.writeText(url).catch(() => {});
-        toast('Pautan video Hand Rail Pro disalin!');
+        toast('Pautan video disalin!');
         return;
       }
 
@@ -9052,8 +10013,7 @@ function setupAdminPortal() {
       saveSocialState();
       commentInput.value = '';
       renderDrawerForActiveReel();
-      const badge = document.querySelector(`[data-comment-count="${activeReelId}"]`);
-      if (badge) badge.textContent = String(countTotalComments(existing));
+      document.querySelectorAll(`[data-comment-count="${activeReelId}"]`).forEach(badge => { badge.textContent = String(countTotalComments(existing)); });
       toast('Komen anda telah disiarkan!');
     });
 
@@ -9088,7 +10048,9 @@ function setupAdminPortal() {
       upDlg?.querySelectorAll('.is-picker-open').forEach(el => el.classList.remove('is-picker-open'));
     };
 
+    const isAdminSession = () => !!(window as any).SahiraAdminPreview;
     document.getElementById('rail-open-upload')?.addEventListener('click', () => {
+      return; // Post Video disorokkan — admin guna Admin → Hand Rail Video
       if (upDlg && !upDlg.open) upDlg.showModal();
     });
     const closeUp = () => { closeUpPickers(); if (upDlg?.open) upDlg.close(); };
@@ -9167,6 +10129,7 @@ function setupAdminPortal() {
 
     document.getElementById('rail-upload-form')?.addEventListener('submit', e => {
       e.preventDefault();
+      if (!isAdminSession()) { closeUp(); return; }
       let handle = (document.getElementById('rail-up-handle')?.value || '@naz_style').trim();
       if (!handle.startsWith('@')) handle = '@' + handle;
       const urlVal = (document.getElementById('rail-up-url')?.value || '').trim();
@@ -9746,10 +10709,31 @@ function setupCafeAudio() {
   syncUI();
 }
 
+// Ikon media sosial di footer: hanya yang ada pautan dipaparkan
+// (jika belum ada satu pun pautan, semua ikon dipaparkan sebagai pratonton tanpa pautan)
+function renderSocialLinks() {
+  const links = (getStoreConfigCache()?.socialLinks) || {};
+  const anySet = Object.values(links).some(v => String(v || '').trim());
+  document.querySelectorAll('.home-social-link').forEach(a => {
+    const url = String(links[a.getAttribute('data-social')] || '').trim();
+    if (url) { a.setAttribute('href', url); a.hidden = false; a.classList.remove('is-placeholder'); a.removeAttribute('aria-disabled'); }
+    else {
+      a.removeAttribute('href');
+      a.hidden = anySet;
+      a.classList.toggle('is-placeholder', !anySet);
+      a.setAttribute('aria-disabled', 'true');
+    }
+  });
+}
+(window as any).SahiraRenderSocial = renderSocialLinks;
+
 // Initial apply on boot
 // Initialize Supabase database before rendering, then apply config
 (async () => {
   await initDatabase();
+  window.SahiraAuth?.refresh?.(); // status VIP dari database
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', renderSocialLinks);
+  else renderSocialLinks();
   // After DB init, reload config from cache
   activeConfig = getStoredAdminConfig();
   if (document.readyState === 'loading') {
