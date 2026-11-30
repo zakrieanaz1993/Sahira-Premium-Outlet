@@ -88,7 +88,7 @@ const dbProductToApp = row => ({
   ...(row.style != null ? { style: String(row.style) } : {}),
   ...(row.code != null && String(row.code).trim() ? { code: String(row.code).trim() } : {})
 });
-let _productAttrColumnsMissing = false;
+let _productAttrColumnsMissing = true;
 const PRODUCT_ATTR_COLUMNS = ['color', 'brand', 'material', 'style', 'code'];
 
 // Convert DB look row to app format
