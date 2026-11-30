@@ -539,7 +539,10 @@ export async function saveProductsToDb(items) {
     // Delete products not in the new list
     const newIds = rows.map(r => r.id);
     const toDelete = previousIds.filter(id => !newIds.includes(id));
-    if (toDelete.length) await supabase.from('products').delete().in('id', toDelete);
+    if (toDelete.length) {
+      const { error: deleteError } = await supabase.from('products').delete().in('id', toDelete);
+      if (deleteError) throw deleteError;
+    }
     // Upsert
     for (const row of rows) {
       const payload = { ...row };
@@ -550,15 +553,20 @@ export async function saveProductsToDb(items) {
         _productAttrColumnsMissing = true;
         console.warn('Kolum color/brand/material/style/code belum wujud dalam jadual products. Jalankan migration 20261125 (attributes & item codes).');
         PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
-        await supabase.from('products').upsert(payload, { onConflict: 'id' });
+        const { error: retryError } = await supabase.from('products').upsert(payload, { onConflict: 'id' });
+        if (retryError) throw retryError;
+      } else if (error) {
+        throw error;
       }
     }
+    return true;
   } catch (err) {
     console.warn('Supabase products save failed:', err);
+    return false;
   }
 }
 
-// ============ LOOKS ============
+// ============ LOOKS ===========
 export function getLooksCache() { return _looksCache; }
 
 export async function saveLooksToDb(looks) {
@@ -613,27 +621,38 @@ export async function saveReelsToDb(reels) {
   try {
     const newIds = rows.map(r => r.id);
     const toDelete = previousReelIds.filter(id => !newIds.includes(id));
-    if (toDelete.length) await supabase.from('reels').delete().in('id', toDelete);
-    for (const row of rows) {
-      await supabase.from('reels').upsert(row, { onConflict: 'id' });
+    if (toDelete.length) {
+      const { error: deleteError } = await supabase.from('reels').delete().in('id', toDelete);
+      if (deleteError) throw deleteError;
     }
+    for (const row of rows) {
+      const { error } = await supabase.from('reels').upsert(row, { onConflict: 'id' });
+      if (error) throw error;
+    }
+    return true;
   } catch (err) {
     console.warn('Supabase reels save failed:', err);
+    return false;
   }
 }
 
-// ============ STORE CONFIG ============
+// ============ STORE CONFIG ===========
 export function getStoreConfigCache() { return _storeConfigCache; }
 
 export async function saveStoreConfigToDb(whatsappNumber) {
   _storeConfigCache.whatsappNumber = String(whatsappNumber || '').replace(/[^\d]/g, '');
   try {
-    await supabase.from('store_config').upsert({
+    const { error } = await supabase.from('store_config').upsert({
       id: 1,
       whatsapp_number: _storeConfigCache.whatsappNumber,
       updated_at: new Date().toISOString()
     });
-  } catch (_) {}
+    if (error) throw error;
+    return true;
+  } catch (err) {
+    console.warn('Supabase store config save failed:', err);
+    return false;
+  }
 }
 
 // Pautan media sosial di footer (TikTok, Facebook, Instagram, Threads, YouTube, Telegram)
@@ -740,13 +759,15 @@ export async function addReelComment(reelId, author, text, parentId) {
 
 // ============ FULL ADMIN CONFIG SAVE ============
 export async function saveAdminConfigToDb(cfg) {
-  const [, looksSaved] = await Promise.all([
+  const [productsSaved, looksSaved, reelsSaved, storeSaved] = await Promise.all([
     saveProductsToDb(cfg.items || []),
     saveLooksToDb(cfg.looks || []),
     saveReelsToDb(cfg.reels || []),
     saveStoreConfigToDb(cfg.whatsappNumber || '')
   ]);
-  if (looksSaved === false) throw new Error('Outfit tidak berjaya disimpan ke database.');
+  if ([productsSaved, looksSaved, reelsSaved, storeSaved].some(result => result === false)) {
+    throw new Error('Sebahagian perubahan tidak berjaya disimpan ke database.');
+  }
   return true;
 }
 
