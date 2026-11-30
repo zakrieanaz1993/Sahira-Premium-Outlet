@@ -571,7 +571,6 @@ export async function saveLooksToDb(looks) {
     pins: Array.isArray(lk.pins) ? lk.pins : [],
     sort_order: idx
   }));
-  _looksCache = looks;
   try {
     // Clear and re-insert (looks don't have stable IDs in the app)
     const { error: deleteError } = await supabase.from('looks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
@@ -580,8 +579,11 @@ export async function saveLooksToDb(looks) {
       const { error: insertError } = await supabase.from('looks').insert(rows);
       if (insertError) throw insertError;
     }
+    _looksCache = looks;
+    return true;
   } catch (err) {
     console.warn('Supabase looks save failed:', err);
+    return false;
   }
 }
 
@@ -738,12 +740,14 @@ export async function addReelComment(reelId, author, text, parentId) {
 
 // ============ FULL ADMIN CONFIG SAVE ============
 export async function saveAdminConfigToDb(cfg) {
-  await Promise.all([
+  const [, looksSaved] = await Promise.all([
     saveProductsToDb(cfg.items || []),
     saveLooksToDb(cfg.looks || []),
     saveReelsToDb(cfg.reels || []),
     saveStoreConfigToDb(cfg.whatsappNumber || '')
   ]);
+  if (looksSaved === false) throw new Error('Outfit tidak berjaya disimpan ke database.');
+  return true;
 }
 
 // ============ RESET TO DEFAULTS ============

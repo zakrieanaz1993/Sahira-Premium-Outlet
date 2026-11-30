@@ -5244,14 +5244,14 @@ function setupAdminPortal() {
     }
   }
 
-  function commitAndPublish({ keepOpen = false, sourceLookIdx = -1 } = {}) {
+  async function commitAndPublish({ keepOpen = false, sourceLookIdx = -1 } = {}) {
     syncLookCardsFromDOM();
     workingConfig = normalizeAdminConfig(workingConfig);
     activeConfig = JSON.parse(JSON.stringify(workingConfig));
     activeConfig.reels = workingConfig.reels.map(r => ({ ...r }));
     let storageSaved = true;
     try {
-      saveAdminConfigToDb(activeConfig);
+      await saveAdminConfigToDb(activeConfig);
     } catch (err) {
       storageSaved = false;
       console.warn('Supabase save warning:', err);
