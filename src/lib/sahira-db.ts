@@ -125,12 +125,22 @@ export async function initDatabase() {
   if (_initPromise) return _initPromise;
   _initPromise = (async () => {
     try {
+      const loadProducts = async () => {
+        const all = [];
+        const pageSize = 40;
+        for (let from = 0; ; from += pageSize) {
+          const { data, error } = await supabase.from('products').select('*').order('sort_order', { ascending: true }).range(from, from + pageSize - 1);
+          if (error) throw error;
+          all.push(...(data || []));
+          if (!data || data.length < pageSize) return { data: all, error: null };
+        }
+      };
       // Load all data in parallel
       const [membersRes, ordersRes, orderItemsRes, productsRes, looksRes, reelsRes, targetsRes, configRes, socialRes, commentsRes] = await Promise.all([
         supabase.from('members').select('*').order('created_at', { ascending: false }),
         supabase.from('orders').select('*').order('created_at', { ascending: false }),
         supabase.from('order_items').select('*'),
-        supabase.from('products').select('*').order('sort_order', { ascending: true }),
+        loadProducts(),
         supabase.from('looks').select('*').order('sort_order', { ascending: true }),
         supabase.from('reels').select('*').order('sort_order', { ascending: true }),
         supabase.from('sales_targets').select('*').eq('id', 1).maybeSingle(),
@@ -534,6 +544,7 @@ export async function saveProductsToDb(items) {
     sort_order: idx
   }));
   const previousIds = _productsCache.map(p => p.id);
+  const previousById = new Map(_productsCache.map(item => [String(item.id), item]));
   _productsCache = items;
   try {
     // Delete products not in the new list
@@ -546,6 +557,8 @@ export async function saveProductsToDb(items) {
     // Upsert
     for (const row of rows) {
       const payload = { ...row };
+      const previous = previousById.get(row.id);
+      if (previous && previous.image === row.image && String(row.image).startsWith('data:')) delete payload.image;
       if (_productAttrColumnsMissing) PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
       const { error } = await supabase.from('products').upsert(payload, { onConflict: 'id' });
       // Jika kolum atribut belum ditambah dalam Supabase, simpan tanpa kolum tersebut (data lain tetap selamat)
