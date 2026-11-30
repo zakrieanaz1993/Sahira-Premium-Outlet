@@ -2540,6 +2540,7 @@ function normalizeAdminConfig(raw) {
     });
     const src = String(lk.src || fallback.src || '');
     return {
+      id: String(lk.id || crypto.randomUUID()),
       name: String(lk.name || fallback.name || 'Look ' + (idx + 1)),
       desc: String(lk.desc ?? fallback.desc ?? ''),
       src,
