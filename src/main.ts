@@ -10736,6 +10736,14 @@ function renderSocialLinks() {
   else renderSocialLinks();
   // After DB init, reload config from cache
   activeConfig = getStoredAdminConfig();
+  if (!getLooksCache().length && activeConfig.looks.length) {
+    await saveLooksToDb(activeConfig.looks);
+    activeConfig = getStoredAdminConfig();
+  }
+  if (!getProductsCache().length && activeConfig.items.length) {
+    await saveProductsToDb(activeConfig.items);
+    activeConfig = getStoredAdminConfig();
+  }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       applyConfigToDOM(activeConfig);
