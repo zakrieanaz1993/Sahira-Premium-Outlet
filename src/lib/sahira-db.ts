@@ -90,7 +90,6 @@ const dbProductToApp = row => ({
 });
 let _productAttrColumnsMissing = false;
 const PRODUCT_ATTR_COLUMNS = ['color', 'brand', 'material', 'style', 'code'];
-let _lookCodeColumnMissing = false;
 
 // Convert DB look row to app format
 const dbLookToApp = row => ({
@@ -570,22 +569,16 @@ export async function saveLooksToDb(looks) {
     srcset: String(lk.srcset || ''),
     products: Array.isArray(lk.products) ? lk.products : [],
     pins: Array.isArray(lk.pins) ? lk.pins : [],
-    code: String(lk.code || ''),
     sort_order: idx
   }));
   _looksCache = looks;
   try {
     // Clear and re-insert (looks don't have stable IDs in the app)
-    await supabase.from('looks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    const { error: deleteError } = await supabase.from('looks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    if (deleteError) throw deleteError;
     if (rows.length) {
-      const payload = _lookCodeColumnMissing ? rows.map(({ code, ...r }) => r) : rows;
-      const { error } = await supabase.from('looks').insert(payload);
-      // Kolum code belum wujud → simpan tanpa kod (data lain tetap selamat)
-      if (error && !_lookCodeColumnMissing && String(error.message || '').includes('code')) {
-        _lookCodeColumnMissing = true;
-        console.warn('Kolum code belum wujud dalam jadual looks. Jalankan migration 20261125100000_add_item_codes.sql.');
-        await supabase.from('looks').insert(rows.map(({ code, ...r }) => r));
-      }
+      const { error: insertError } = await supabase.from('looks').insert(rows);
+      if (insertError) throw insertError;
     }
   } catch (err) {
     console.warn('Supabase looks save failed:', err);
