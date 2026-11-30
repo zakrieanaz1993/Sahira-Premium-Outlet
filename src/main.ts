@@ -2540,7 +2540,6 @@ function normalizeAdminConfig(raw) {
     });
     const src = String(lk.src || fallback.src || '');
     return {
-      id: String(lk.id || crypto.randomUUID()),
       name: String(lk.name || fallback.name || 'Look ' + (idx + 1)),
       desc: String(lk.desc ?? fallback.desc ?? ''),
       src,
@@ -5245,14 +5244,14 @@ function setupAdminPortal() {
     }
   }
 
-  async function commitAndPublish({ keepOpen = false, sourceLookIdx = -1 } = {}) {
+  function commitAndPublish({ keepOpen = false, sourceLookIdx = -1 } = {}) {
     syncLookCardsFromDOM();
     workingConfig = normalizeAdminConfig(workingConfig);
     activeConfig = JSON.parse(JSON.stringify(workingConfig));
     activeConfig.reels = workingConfig.reels.map(r => ({ ...r }));
     let storageSaved = true;
     try {
-      await saveAdminConfigToDb(activeConfig);
+      saveAdminConfigToDb(activeConfig);
     } catch (err) {
       storageSaved = false;
       console.warn('Supabase save warning:', err);
@@ -10737,14 +10736,6 @@ function renderSocialLinks() {
   else renderSocialLinks();
   // After DB init, reload config from cache
   activeConfig = getStoredAdminConfig();
-  if (!getLooksCache().length && activeConfig.looks.length) {
-    await saveLooksToDb(activeConfig.looks);
-    activeConfig = getStoredAdminConfig();
-  }
-  if (!getProductsCache().length && activeConfig.items.length) {
-    await saveProductsToDb(activeConfig.items);
-    activeConfig = getStoredAdminConfig();
-  }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       applyConfigToDOM(activeConfig);

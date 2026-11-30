@@ -88,12 +88,12 @@ const dbProductToApp = row => ({
   ...(row.style != null ? { style: String(row.style) } : {}),
   ...(row.code != null && String(row.code).trim() ? { code: String(row.code).trim() } : {})
 });
-let _productAttrColumnsMissing = true;
+let _productAttrColumnsMissing = false;
 const PRODUCT_ATTR_COLUMNS = ['color', 'brand', 'material', 'style', 'code'];
+let _lookCodeColumnMissing = false;
 
 // Convert DB look row to app format
 const dbLookToApp = row => ({
-  id: String(row.id || ''),
   name: String(row.name || 'Outfit'),
   desc: String(row.description || ''),
   src: String(row.src || ''),
@@ -126,40 +126,25 @@ export async function initDatabase() {
   if (_initPromise) return _initPromise;
   _initPromise = (async () => {
     try {
-      const loadProducts = async () => {
-        const all = [];
-        const pageSize = 40;
-        for (let from = 0; ; from += pageSize) {
-          const { data, error } = await supabase.from('products').select('*').order('sort_order', { ascending: true }).range(from, from + pageSize - 1);
-          if (error) return { data: all, error };
-          all.push(...(data || []));
-          if (!data || data.length < pageSize) return { data: all, error: null };
-        }
-      };
-      const safeQuery = promise => promise.then(result => result).catch(error => ({ data: null, error }));
-      // Keep successful tables available even when one request fails or times out.
+      // Load all data in parallel
       const [membersRes, ordersRes, orderItemsRes, productsRes, looksRes, reelsRes, targetsRes, configRes, socialRes, commentsRes] = await Promise.all([
-        safeQuery(supabase.from('members').select('*').order('created_at', { ascending: false })),
-        safeQuery(supabase.from('orders').select('*').order('created_at', { ascending: false })),
-        safeQuery(supabase.from('order_items').select('*')),
-        loadProducts(),
-        safeQuery(supabase.from('looks').select('*').order('sort_order', { ascending: true })),
-        safeQuery(supabase.from('reels').select('*').order('sort_order', { ascending: true })),
-        safeQuery(supabase.from('sales_targets').select('*').eq('id', 1).maybeSingle()),
-        safeQuery(supabase.from('store_config').select('*').eq('id', 1).maybeSingle()),
-        safeQuery(supabase.from('reel_social').select('*').eq('session_key', getSessionKey())),
-        safeQuery(supabase.from('reel_comments').select('*')),
+        supabase.from('members').select('*').order('created_at', { ascending: false }),
+        supabase.from('orders').select('*').order('created_at', { ascending: false }),
+        supabase.from('order_items').select('*'),
+        supabase.from('products').select('*').order('sort_order', { ascending: true }),
+        supabase.from('looks').select('*').order('sort_order', { ascending: true }),
+        supabase.from('reels').select('*').order('sort_order', { ascending: true }),
+        supabase.from('sales_targets').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('store_config').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('reel_social').select('*').eq('session_key', getSessionKey()),
+        supabase.from('reel_comments').select('*'),
       ]);
 
-      [membersRes, ordersRes, orderItemsRes, productsRes, looksRes, reelsRes, targetsRes, configRes, socialRes, commentsRes]
-        .forEach((result, index) => {
-          if (result?.error) console.warn(`Supabase table load failed (${index}):`, result.error);
-        });
-      _membersCache = Array.isArray(membersRes.data) ? membersRes.data : [];
-      _ordersCache = buildOrdersFromDb(Array.isArray(ordersRes.data) ? ordersRes.data : [], Array.isArray(orderItemsRes.data) ? orderItemsRes.data : []);
-      _productsCache = (Array.isArray(productsRes.data) ? productsRes.data : []).map(dbProductToApp);
-      _looksCache = (Array.isArray(looksRes.data) ? looksRes.data : []).map(dbLookToApp);
-      _reelsCache = (Array.isArray(reelsRes.data) ? reelsRes.data : []).map(dbReelToApp);
+      _membersCache = membersRes.data || [];
+      _ordersCache = buildOrdersFromDb(ordersRes.data || [], orderItemsRes.data || []);
+      _productsCache = (productsRes.data || []).map(dbProductToApp);
+      _looksCache = (looksRes.data || []).map(dbLookToApp);
+      _reelsCache = (reelsRes.data || []).map(dbReelToApp);
 
       if (targetsRes.data) {
         _salesTargetsCache = {
@@ -550,21 +535,15 @@ export async function saveProductsToDb(items) {
     sort_order: idx
   }));
   const previousIds = _productsCache.map(p => p.id);
-  const previousById = new Map(_productsCache.map(item => [String(item.id), item]));
   _productsCache = items;
   try {
     // Delete products not in the new list
     const newIds = rows.map(r => r.id);
     const toDelete = previousIds.filter(id => !newIds.includes(id));
-    if (toDelete.length) {
-      const { error: deleteError } = await supabase.from('products').delete().in('id', toDelete);
-      if (deleteError) throw deleteError;
-    }
+    if (toDelete.length) await supabase.from('products').delete().in('id', toDelete);
     // Upsert
     for (const row of rows) {
       const payload = { ...row };
-      const previous = previousById.get(row.id);
-      if (previous && previous.image === row.image && String(row.image).startsWith('data:')) delete payload.image;
       if (_productAttrColumnsMissing) PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
       const { error } = await supabase.from('products').upsert(payload, { onConflict: 'id' });
       // Jika kolum atribut belum ditambah dalam Supabase, simpan tanpa kolum tersebut (data lain tetap selamat)
@@ -572,50 +551,44 @@ export async function saveProductsToDb(items) {
         _productAttrColumnsMissing = true;
         console.warn('Kolum color/brand/material/style/code belum wujud dalam jadual products. Jalankan migration 20261125 (attributes & item codes).');
         PRODUCT_ATTR_COLUMNS.forEach(c => delete payload[c]);
-        const { error: retryError } = await supabase.from('products').upsert(payload, { onConflict: 'id' });
-        if (retryError) throw retryError;
-      } else if (error) {
-        throw error;
+        await supabase.from('products').upsert(payload, { onConflict: 'id' });
       }
     }
-    return true;
   } catch (err) {
     console.warn('Supabase products save failed:', err);
-    return false;
   }
 }
 
-// ============ LOOKS ===========
+// ============ LOOKS ============
 export function getLooksCache() { return _looksCache; }
 
 export async function saveLooksToDb(looks) {
   const rows = looks.map((lk, idx) => ({
-    id: String(lk.id || crypto.randomUUID()),
     name: String(lk.name || 'Outfit'),
     description: String(lk.desc || ''),
     src: String(lk.src || ''),
     srcset: String(lk.srcset || ''),
     products: Array.isArray(lk.products) ? lk.products : [],
     pins: Array.isArray(lk.pins) ? lk.pins : [],
+    code: String(lk.code || ''),
     sort_order: idx
   }));
+  _looksCache = looks;
   try {
-    const previousIds = _looksCache.map(look => String(look.id || '')).filter(Boolean);
-    const newIds = rows.map(row => row.id);
-    const toDelete = previousIds.filter(id => !newIds.includes(id));
-    if (toDelete.length) {
-      const { error: deleteError } = await supabase.from('looks').delete().in('id', toDelete);
-      if (deleteError) throw deleteError;
-    }
+    // Clear and re-insert (looks don't have stable IDs in the app)
+    await supabase.from('looks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
     if (rows.length) {
-      const { error: upsertError } = await supabase.from('looks').upsert(rows, { onConflict: 'id' });
-      if (upsertError) throw upsertError;
+      const payload = _lookCodeColumnMissing ? rows.map(({ code, ...r }) => r) : rows;
+      const { error } = await supabase.from('looks').insert(payload);
+      // Kolum code belum wujud → simpan tanpa kod (data lain tetap selamat)
+      if (error && !_lookCodeColumnMissing && String(error.message || '').includes('code')) {
+        _lookCodeColumnMissing = true;
+        console.warn('Kolum code belum wujud dalam jadual looks. Jalankan migration 20261125100000_add_item_codes.sql.');
+        await supabase.from('looks').insert(rows.map(({ code, ...r }) => r));
+      }
     }
-    _looksCache = looks.map((look, idx) => ({ ...look, id: rows[idx].id }));
-    return true;
   } catch (err) {
     console.warn('Supabase looks save failed:', err);
-    return false;
   }
 }
 
@@ -645,38 +618,27 @@ export async function saveReelsToDb(reels) {
   try {
     const newIds = rows.map(r => r.id);
     const toDelete = previousReelIds.filter(id => !newIds.includes(id));
-    if (toDelete.length) {
-      const { error: deleteError } = await supabase.from('reels').delete().in('id', toDelete);
-      if (deleteError) throw deleteError;
-    }
+    if (toDelete.length) await supabase.from('reels').delete().in('id', toDelete);
     for (const row of rows) {
-      const { error } = await supabase.from('reels').upsert(row, { onConflict: 'id' });
-      if (error) throw error;
+      await supabase.from('reels').upsert(row, { onConflict: 'id' });
     }
-    return true;
   } catch (err) {
     console.warn('Supabase reels save failed:', err);
-    return false;
   }
 }
 
-// ============ STORE CONFIG ===========
+// ============ STORE CONFIG ============
 export function getStoreConfigCache() { return _storeConfigCache; }
 
 export async function saveStoreConfigToDb(whatsappNumber) {
   _storeConfigCache.whatsappNumber = String(whatsappNumber || '').replace(/[^\d]/g, '');
   try {
-    const { error } = await supabase.from('store_config').upsert({
+    await supabase.from('store_config').upsert({
       id: 1,
       whatsapp_number: _storeConfigCache.whatsappNumber,
       updated_at: new Date().toISOString()
     });
-    if (error) throw error;
-    return true;
-  } catch (err) {
-    console.warn('Supabase store config save failed:', err);
-    return false;
-  }
+  } catch (_) {}
 }
 
 // Pautan media sosial di footer (TikTok, Facebook, Instagram, Threads, YouTube, Telegram)
@@ -783,16 +745,12 @@ export async function addReelComment(reelId, author, text, parentId) {
 
 // ============ FULL ADMIN CONFIG SAVE ============
 export async function saveAdminConfigToDb(cfg) {
-  const [productsSaved, looksSaved, reelsSaved, storeSaved] = await Promise.all([
+  await Promise.all([
     saveProductsToDb(cfg.items || []),
     saveLooksToDb(cfg.looks || []),
     saveReelsToDb(cfg.reels || []),
     saveStoreConfigToDb(cfg.whatsappNumber || '')
   ]);
-  if ([productsSaved, looksSaved, reelsSaved, storeSaved].some(result => result === false)) {
-    throw new Error('Sebahagian perubahan tidak berjaya disimpan ke database.');
-  }
-  return true;
 }
 
 // ============ RESET TO DEFAULTS ============
