@@ -63,23 +63,46 @@ const buildOrdersFromDb = (orders, items) => {
   })).filter(o => o.items.length > 0);
 };
 
+// ---- Pembantu: terima nama kolum alternatif (cth: jadual yang dicipta oleh Bolt) ----
+const pick = (row, ...keys) => {
+  for (const k of keys) { if (row && row[k] !== undefined && row[k] !== null && row[k] !== '') return row[k]; }
+  return undefined;
+};
+const toList = v => {
+  if (Array.isArray(v)) return v.map(x => String(x).trim()).filter(Boolean);
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return [];
+    if (t.startsWith('[')) { try { const j = JSON.parse(t); if (Array.isArray(j)) return j.map(x => String(x).trim()).filter(Boolean); } catch (_) {} }
+    if (t.startsWith('{') && t.endsWith('}')) return t.slice(1, -1).split(',').map(x => x.replace(/^"|"$/g, '').trim()).filter(Boolean);
+    return t.split(/[|,]/).map(x => x.trim()).filter(Boolean);
+  }
+  return [];
+};
+const toJsonArray = v => {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string') { try { const j = JSON.parse(v); return Array.isArray(j) ? j : []; } catch (_) { return []; } }
+  return [];
+};
+const toBool = v => v === true || v === 1 || /^(true|t|1|yes|new|baru)$/i.test(String(v ?? ''));
+
 // Convert DB product row to app format
 const dbProductToApp = row => ({
-  id: String(row.id),
-  name: String(row.name || 'Item'),
-  type: String(row.type || 'Sahira Premium Outlet'),
-  category: String(row.category || 'apparel'),
-  isNew: Boolean(row.is_new),
-  price: Number(row.price) || 0,
-  discount: Number(row.discount) || 0,
+  id: String(pick(row, 'id', 'product_id', 'sku') ?? ''),
+  name: String(pick(row, 'name', 'title', 'product_name') || 'Item'),
+  type: String(pick(row, 'type', 'vendor') || 'Sahira Premium Outlet'),
+  category: String(pick(row, 'category') || 'apparel').toLowerCase(),
+  isNew: row.is_new !== undefined ? toBool(row.is_new) : (row.isNew !== undefined ? toBool(row.isNew) : (row.condition ? /new|baru/i.test(row.condition) : true)),
+  price: Number(pick(row, 'price', 'harga')) || 0,
+  discount: Number(pick(row, 'discount')) || 0,
   offerEnabled: Boolean(row.offer_enabled),
   offerType: String(row.offer_type || 'flash_sale'),
   offerLabel: String(row.offer_label || ''),
   offerDiscount: Number(row.offer_discount) || 0,
   offerEndsAt: row.offer_ends_at ? new Date(row.offer_ends_at).toISOString() : null,
-  stock: Number(row.stock) || 0,
-  sizes: Array.isArray(row.sizes) ? row.sizes : [],
-  image: String(row.image || ''),
+  stock: Number(pick(row, 'stock', 'quantity', 'qty', 'stok')) || 0,
+  sizes: toList(pick(row, 'sizes', 'size')),
+  image: String(pick(row, 'image', 'image_url', 'imageUrl', 'img', 'photo') || ''),
   url: String(row.url || ''),
   // Atribut penapis Gallery (kolum baru — mungkin belum wujud jika migration belum dijalankan)
   ...(row.color != null ? { color: String(row.color) } : {}),
@@ -94,20 +117,20 @@ let _lookCodeColumnMissing = false;
 
 // Convert DB look row to app format
 const dbLookToApp = row => ({
-  name: String(row.name || 'Outfit'),
-  desc: String(row.description || ''),
-  src: String(row.src || ''),
+  name: String(pick(row, 'name', 'title') || 'Outfit'),
+  desc: String(pick(row, 'description', 'desc') || ''),
+  src: String(pick(row, 'src', 'image', 'image_url', 'imageUrl') || ''),
   srcset: String(row.srcset || ''),
-  products: Array.isArray(row.products) ? row.products : [],
-  pins: Array.isArray(row.pins) ? row.pins : [],
+  products: toList(pick(row, 'products', 'product_ids', 'items')),
+  pins: toJsonArray(pick(row, 'pins')),
   ...(row.code != null && String(row.code).trim() ? { code: String(row.code).trim() } : {})
 });
 
 // Convert DB reel row to app format
 const dbReelToApp = row => ({
   id: String(row.id),
-  lookIndex: Number(row.look_index) || 0,
-  videoUrl: String(row.video_url || ''),
+  lookIndex: Number(pick(row, 'look_index', 'lookIndex')) || 0,
+  videoUrl: String(pick(row, 'video_url', 'videoUrl', 'url') || ''),
   handle: String(row.handle || '@sahirapremiumoutlet'),
   verified: row.verified !== false,
   following: row.following !== false,
@@ -121,6 +144,33 @@ const dbReelToApp = row => ({
   comments: Array.isArray(row.comments) ? row.comments : []
 });
 
+// ============ STATUS SAMBUNGAN DATABASE ============
+// Rekod hasil setiap jadual supaya admin nampak punca jika data tidak keluar
+const _dbStatus: any = { host: '', checkedAt: null, tables: {} };
+export function getDbStatus() { return _dbStatus; }
+try { _dbStatus.host = new URL(import.meta.env.VITE_SUPABASE_URL || '').host; } catch (_) { _dbStatus.host = ''; }
+
+// Cuba pertanyaan penuh; jika gagal (cth: kolum sort_order tiada), cuba semula dengan select('*') biasa
+async function safeSelect(table, build, { single = false } = {}) {
+  const record = (res, fallback) => {
+    const rows = single ? (res.data ? 1 : 0) : (Array.isArray(res.data) ? res.data.length : 0);
+    _dbStatus.tables[table] = { count: rows, error: res.error ? String(res.error.message || res.error) : '', code: res.error?.code || '', fallback };
+    if (res.error) console.warn(`[Sahira DB] ${table}: ${res.error.message || res.error}`);
+  };
+  try {
+    const res = await build(supabase.from(table).select('*'));
+    if (!res.error) { record(res, false); return res; }
+    const plain = single ? await supabase.from(table).select('*').limit(1) : await supabase.from(table).select('*');
+    const res2 = single ? { data: Array.isArray(plain.data) ? (plain.data[0] || null) : null, error: plain.error } : plain;
+    record(res2.error ? res : res2, true);
+    return res2.error ? { data: single ? null : [], error: res.error } : res2;
+  } catch (err) {
+    _dbStatus.tables[table] = { count: 0, error: String(err?.message || err), code: 'NETWORK', fallback: false };
+    console.warn(`[Sahira DB] ${table}:`, err);
+    return { data: single ? null : [], error: err };
+  }
+}
+
 // ============ INITIALIZATION ============
 export async function initDatabase() {
   if (_initPromise) return _initPromise;
@@ -128,21 +178,23 @@ export async function initDatabase() {
     try {
       // Load all data in parallel
       const [membersRes, ordersRes, orderItemsRes, productsRes, looksRes, reelsRes, targetsRes, configRes, socialRes, commentsRes] = await Promise.all([
-        supabase.from('members').select('*').order('created_at', { ascending: false }),
-        supabase.from('orders').select('*').order('created_at', { ascending: false }),
-        supabase.from('order_items').select('*'),
-        supabase.from('products').select('*').order('sort_order', { ascending: true }),
-        supabase.from('looks').select('*').order('sort_order', { ascending: true }),
-        supabase.from('reels').select('*').order('sort_order', { ascending: true }),
-        supabase.from('sales_targets').select('*').eq('id', 1).maybeSingle(),
-        supabase.from('store_config').select('*').eq('id', 1).maybeSingle(),
-        supabase.from('reel_social').select('*').eq('session_key', getSessionKey()),
-        supabase.from('reel_comments').select('*'),
+        safeSelect('members', q => q.order('created_at', { ascending: false })),
+        safeSelect('orders', q => q.order('created_at', { ascending: false })),
+        safeSelect('order_items', q => q),
+        safeSelect('products', q => q.order('sort_order', { ascending: true })),
+        safeSelect('looks', q => q.order('sort_order', { ascending: true })),
+        safeSelect('reels', q => q.order('sort_order', { ascending: true })),
+        safeSelect('sales_targets', q => q.eq('id', 1).maybeSingle(), { single: true }),
+        safeSelect('store_config', q => q.eq('id', 1).maybeSingle(), { single: true }),
+        safeSelect('reel_social', q => q.eq('session_key', getSessionKey())),
+        safeSelect('reel_comments', q => q),
       ]);
+      _dbStatus.checkedAt = new Date().toISOString();
+      try { console.table(Object.fromEntries(Object.entries(_dbStatus.tables).map(([k, v]: any) => [k, { baris: v.count, ralat: v.error }]))); } catch (_) {}
 
       _membersCache = membersRes.data || [];
       _ordersCache = buildOrdersFromDb(ordersRes.data || [], orderItemsRes.data || []);
-      _productsCache = (productsRes.data || []).map(dbProductToApp);
+      _productsCache = (productsRes.data || []).map(dbProductToApp).filter(p => p.id);
       _looksCache = (looksRes.data || []).map(dbLookToApp);
       _reelsCache = (reelsRes.data || []).map(dbReelToApp);
 

@@ -1,7 +1,7 @@
 // @ts-nocheck
 'use strict';
 import {
-  initDatabase, getMembersCache, upsertMember, deleteMember, setMemberTier, refreshMembersFromDb,
+  initDatabase, getDbStatus, getMembersCache, upsertMember, deleteMember, setMemberTier, refreshMembersFromDb,
   getOrdersCache, addOrderToDb, toggleOrderItemInDb, markOrderPaidInDb,
   markItemStockDeductedInDb, deleteOrderFromDb, getSummaryStatsFromCache,
   getReservedQtyByItem, refreshOrdersFromDb,
@@ -3161,7 +3161,43 @@ function setupAdminPortal() {
     if (activeAdminTab === 'offers') renderAdminOffers();
   }
 
+  // Kad Status Database: tunjuk jumlah baris yang website berjaya baca dari setiap jadual
+  function renderDbStatus() {
+    const el = document.getElementById('admin-db-status');
+    if (!el) return;
+    const st = getDbStatus();
+    const main = [['products', 'Stok & Item'], ['looks', 'Outfits'], ['reels', 'Video Watch Now'], ['members', 'Ahli'], ['orders', 'Tempahan'], ['store_config', 'Tetapan Kedai']];
+    const rows = main.map(([t, label]) => {
+      const r = st.tables[t];
+      let state = 'ok', note = `${r?.count ?? 0} baris`;
+      if (!r) { state = 'warn'; note = 'Belum disemak'; }
+      else if (r.error) {
+        state = 'err';
+        note = /does not exist|42P01|PGRST205|Could not find the table/i.test(r.error + r.code) ? 'Jadual tiada' : (r.code === 'NETWORK' ? 'Tiada sambungan' : 'Ralat');
+      } else if (!r.count && t !== 'orders' && t !== 'members') { state = 'warn'; note = '0 baris'; }
+      return `<div class="admin-db-row is-${state}" title="${esc(r?.error || '')}"><span class="admin-db-dot"></span><span class="admin-db-name">${label}<small>${t}</small></span><span class="admin-db-val">${note}</span></div>`;
+    }).join('');
+    const anyErr = main.some(([t]) => st.tables[t]?.error);
+    const emptyCore = !main.slice(0, 3).some(([t]) => (st.tables[t]?.count || 0) > 0);
+    let tip = '';
+    if (anyErr) tip = 'Ada jadual yang gagal dibaca. Jalankan <code>supabase/bolt-database-setup.sql</code> di Bolt (lihat BOLT-DATABASE.md) supaya semua jadual, kolum &amp; kebenaran (RLS) betul.';
+    else if (emptyCore) tip = 'Website berjaya bersambung tetapi jadual <b>products / looks / reels</b> kosong. Jika Bolt → Tables menunjukkan ada data, kemungkinan: (1) kebenaran RLS menyekat bacaan awam — jalankan <code>bolt-database-setup.sql</code>; atau (2) website disambung ke database lain — semak host di bawah sama dengan Bolt Database.';
+    el.innerHTML = `
+      <div class="admin-db-head">
+        <strong>Status Database</strong>
+        <span class="admin-db-host">Disambung ke: <code>${esc(st.host || 'tiada VITE_SUPABASE_URL')}</code></span>
+        <button type="button" class="admin-btn secondary admin-btn-xs" id="admin-db-recheck">Semak Semula</button>
+      </div>
+      <div class="admin-db-grid">${rows}</div>
+      ${tip ? `<p class="admin-db-tip">${tip}</p>` : ''}`;
+  }
+  document.addEventListener('click', e => {
+    if (!e.target.closest || !e.target.closest('#admin-db-recheck')) return;
+    window.location.reload();
+  });
+
   function renderAdminOverview() {
+    renderDbStatus();
     updateSidebarCounts();
     const kpiGrid = document.getElementById('admin-kpi-grid');
     const lowList = document.getElementById('admin-lowstock-list');
