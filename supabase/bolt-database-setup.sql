@@ -6,6 +6,86 @@
 -- =====================================================================
 
 -- ---------------------------------------------------------------
+-- PASTIKAN SEMUA KOLUM WUJUD (jika jadual sudah dicipta lebih awal, cth oleh Bolt)
+-- ---------------------------------------------------------------
+ALTER TABLE IF EXISTS members ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Pelanggan Sahira';
+ALTER TABLE IF EXISTS members ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS members ADD COLUMN IF NOT EXISTS phone_norm text;
+ALTER TABLE IF EXISTS members ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS members ADD COLUMN IF NOT EXISTS last_login_at timestamptz DEFAULT now();
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS ref text;
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS customer_name text NOT NULL DEFAULT 'Pelanggan Sahira';
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS customer_phone text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS order_id text;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS item_id text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS variant_id bigint NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Item';
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS size text NOT NULL DEFAULT '-';
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS qty int NOT NULL DEFAULT 1;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS unit_price numeric NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS image text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'locked';
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS stock_deducted boolean NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS locked_at timestamptz;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS paid_at timestamptz;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS unlocked_at timestamptz;
+ALTER TABLE IF EXISTS order_items ADD COLUMN IF NOT EXISTS unlock_reason text;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Item';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS type text NOT NULL DEFAULT 'Sahira Premium Outlet';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT 'apparel';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS is_new boolean NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS price numeric NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS discount int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS stock int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS sizes text[] NOT NULL DEFAULT '{}';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS image text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS url text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS sort_order int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS products ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Outfit';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS src text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS srcset text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS products text[] NOT NULL DEFAULT '{}';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS pins jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS sort_order int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS looks ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS look_index int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS video_url text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS handle text NOT NULL DEFAULT '@sahirapremiumoutlet';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS verified boolean NOT NULL DEFAULT true;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS following boolean NOT NULL DEFAULT true;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT 'apparel';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS caption text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS audio text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS base_likes int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS base_saves int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS base_shares int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS bg_tone text[] NOT NULL DEFAULT '{}';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS comments jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS sort_order int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS reels ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS reel_id text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS session_key text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS is_liked boolean NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS is_saved boolean NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS is_following boolean NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS reel_social ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS reel_id text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS author text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS text text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS parent_id uuid;
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS reel_comments ADD COLUMN IF NOT EXISTS likes int NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS sales_targets ADD COLUMN IF NOT EXISTS daily numeric NOT NULL DEFAULT 500;
+ALTER TABLE IF EXISTS sales_targets ADD COLUMN IF NOT EXISTS monthly numeric NOT NULL DEFAULT 5000;
+ALTER TABLE IF EXISTS sales_targets ADD COLUMN IF NOT EXISTS monthly_units int NOT NULL DEFAULT 40;
+ALTER TABLE IF EXISTS sales_targets ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE IF EXISTS store_config ADD COLUMN IF NOT EXISTS whatsapp_number text NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS store_config ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
+-- ---------------------------------------------------------------
 -- 20261115173509_create_sahira_schema.sql
 -- ---------------------------------------------------------------
 /*
@@ -409,3 +489,21 @@ ALTER TABLE members ADD COLUMN IF NOT EXISTS vip_since timestamptz;
 -- ---------------------------------------------------------------
 -- Pautan media sosial yang dipaparkan di footer website
 ALTER TABLE store_config ADD COLUMN IF NOT EXISTS social_links jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- ---------------------------------------------------------------
+-- Ahli yang dicipta tanpa phone_norm: isi dari no. telefon (sama logik dengan website)
+-- ---------------------------------------------------------------
+UPDATE members SET phone_norm = CASE
+    WHEN regexp_replace(phone, '[^0-9]', '', 'g') LIKE '60%' AND length(regexp_replace(phone, '[^0-9]', '', 'g')) >= 10
+      THEN '0' || substr(regexp_replace(phone, '[^0-9]', '', 'g'), 3)
+    ELSE regexp_replace(phone, '[^0-9]', '', 'g') END
+  WHERE (phone_norm IS NULL OR phone_norm = '') AND coalesce(phone, '') <> '';
+
+-- ---------------------------------------------------------------
+-- Baris tetapan asas (diperlukan oleh website)
+-- ---------------------------------------------------------------
+INSERT INTO store_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+INSERT INTO sales_targets (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- Muat semula cache skema API supaya kolum baru terus dikenali
+NOTIFY pgrst, 'reload schema';
